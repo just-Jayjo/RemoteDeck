@@ -397,9 +397,21 @@ const oc = {
 // Prefer the real exe so no shell is involved; fall back to the npm shim on PATH.
 const OPENCODE_EXE = [path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')].find((p) => fs.existsSync(p));
 // Which AI tools this PC has. The app hides the tab of a tool that is not installed (other people's PCs).
+// Claude Code engine. The SDK ships its own 300+ MB copy; the Windows package leaves it out and uses the Claude
+// Code the user already installed (npm or the native installer). undefined = let the SDK use its bundled copy.
+const CLAUDE_EXE = (() => {
+  if (fs.existsSync(path.join(HERE, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-win32-x64', 'claude.exe'))) return undefined;
+  const found = [];
+  const w = spawnSync('where', ['claude.exe'], { windowsHide: true });
+  if (w.status === 0) found.push(...w.stdout.toString().split(/\r?\n/).map((x) => x.trim()));
+  found.push(path.join(os.homedir(), '.local', 'bin', 'claude.exe'),
+    path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'));
+  return found.find((p) => p && fs.existsSync(p)) || null;
+})();
+const CLAUDE_OPTS = CLAUDE_EXE ? { pathToClaudeCodeExecutable: CLAUDE_EXE } : {};
 const HAS = {
   opencode: !!OPENCODE_EXE || spawnSync('where', ['opencode'], { windowsHide: true }).status === 0,
-  claude: fs.existsSync(path.join(os.homedir(), '.claude')),
+  claude: CLAUDE_EXE !== null && fs.existsSync(path.join(os.homedir(), '.claude')),
 };
 async function ocEnsure() {
   if (await portOpen(CFG.opencodePort)) { ocEvents(); return; }
@@ -656,6 +668,7 @@ function startClaudeRun({ resume, cwd, model }) {
       permissionMode: 'default',
       settingSources: ['user', 'project', 'local'],
       systemPrompt: { type: 'preset', preset: 'claude_code' },
+      ...CLAUDE_OPTS,
     },
   });
   (async () => {
@@ -841,7 +854,7 @@ async function claudeModelList() {
   const fallback = ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].map((v) => ({ value: v, displayName: v }));
   const input = inputQueue();
   try {
-    const q = query({ prompt: input, options: { cwd: ROOT, settingSources: ['user'] } });
+    const q = query({ prompt: input, options: { cwd: ROOT, settingSources: ['user'], ...CLAUDE_OPTS } });
     const list = await Promise.race([q.supportedModels(), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 20000))]);
     clModels = { at: Date.now(), list };
     return list;

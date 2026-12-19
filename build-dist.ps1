@@ -37,6 +37,8 @@ foreach ($f in 'server.mjs', 'package.json', 'package-lock.json') { Copy-Item (J
 Push-Location "$stage\server"
 & npm ci --omit=dev --no-audit --no-fund
 if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+# The SDK's own 300+ MB Claude Code copy: left out, the server uses the Claude Code installed on the user's PC.
+Remove-Item 'node_modules\@anthropic-ai\claude-agent-sdk-win32-x64' -Recurse -Force -ErrorAction SilentlyContinue
 Pop-Location
 
 # Node.js runtime (same official build that is installed on the build PC) and its license.
