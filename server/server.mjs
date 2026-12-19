@@ -1171,7 +1171,10 @@ const server = http.createServer(async (req, res) => {
     const tip = tailscaleIp();
     if (!tip) { res.writeHead(404); res.end(); return; }
     const link = `remotedeck://pair?host=${encodeURIComponent(`${tip}:${CFG.port}`)}&token=${encodeURIComponent(CFG.token)}`;
-    const png = await QRCode.toBuffer(link, { type: 'png', margin: 2, width: 360, color: { dark: '#0c1118', light: '#ffffff' } });
+    // Drawn at the exact size the window shows it (?w=) so it is never rescaled and blurred; low error correction = fewer,
+    // bigger squares and a 4-square quiet zone, which older phone cameras read much more easily off a screen.
+    const w = Math.min(800, Math.max(160, parseInt(url.searchParams.get('w'), 10) || 360));
+    const png = await QRCode.toBuffer(link, { type: 'png', errorCorrectionLevel: 'L', margin: 4, width: w, color: { dark: '#000000', light: '#ffffff' } });
     res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }); res.end(png); return;
   }
   if (req.headers['x-lang'] === 'zh' || req.headers['x-lang'] === 'en') UI_LANG = req.headers['x-lang'];

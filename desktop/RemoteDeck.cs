@@ -142,7 +142,7 @@ class MainForm : Form {
         status = Lbl(26, 62, 390, 22, 10, Muted);
         tsLine = Lbl(26, 86, 390, 22, 10, Muted);
         var frame = new Panel { Left = 90, Top = 120, Width = 260, Height = 260, BackColor = Color.White };
-        qr = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.White };
+        qr = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.CenterImage, BackColor = Color.White };
         frame.Controls.Add(qr); Controls.Add(frame);
         hint = Lbl(24, 388, 392, 22, 9.5f, Muted); hint.TextAlign = ContentAlignment.MiddleCenter;
         addrLabel = Lbl(26, 422, 110, 22, 10, Muted);
@@ -250,7 +250,7 @@ class MainForm : Form {
                     info = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(wc.DownloadString("http://127.0.0.1:" + port + "/local/info"));
                 var h = (string)info["host"];
                 if (h != "" && h != qrFor && Visible)
-                    using (var wc = new WebClient()) img = Image.FromStream(new MemoryStream(wc.DownloadData("http://127.0.0.1:" + port + "/local/qr.png")));
+                    using (var wc = new WebClient()) img = Image.FromStream(new MemoryStream(wc.DownloadData("http://127.0.0.1:" + port + "/local/qr.png?w=260")));
             } catch { }
             try { BeginInvoke((Action)delegate { Apply(info, img); building = false; }); } catch { building = false; }
         });
