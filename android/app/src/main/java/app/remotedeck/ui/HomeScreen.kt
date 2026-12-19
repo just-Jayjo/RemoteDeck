@@ -55,11 +55,14 @@ fun SetupScreen(state: AppState) {
                 Text("REMOTEDECK", style = MaterialTheme.typography.headlineMedium, color = Text1, letterSpacing = 2.sp)
             }
             Text(tr("在電腦上裝好 RemoteDeck 伺服器後，會出現一個配對 QR code，用下面的按鈕掃描。", "Open RemoteDeck on your PC. It shows a pairing QR code: scan it with the button below."), color = Muted)
-            val ctx = LocalContext.current
+            val scan = androidx.activity.compose.rememberLauncherForActivityResult(com.journeyapps.barcodescanner.ScanContract()) { r ->
+                r.contents?.let { busy = true; state.pairFromLink(it) { busy = false } }
+            }
             PrimaryButton(tr("掃描配對", "Scan to pair"), enabled = !busy, modifier = Modifier.fillMaxWidth().height(52.dp), onClick = {
-                com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(ctx).startScan()
-                    .addOnSuccessListener { b -> b.rawValue?.let { busy = true; state.pairFromLink(it) { busy = false } } }
-                    .addOnFailureListener { state.message = tr("掃描器打不開，請改用下面手動輸入", "Couldn't open the scanner. Enter the details below instead.") }
+                scan.launch(com.journeyapps.barcodescanner.ScanOptions()
+                    .setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                    .setPrompt(tr("對準電腦上 RemoteDeck 視窗的 QR code", "Point at the QR code in the RemoteDeck window on your PC"))
+                    .setBeepEnabled(false).setOrientationLocked(false))
             })
             Text(tr("或手動輸入", "Or enter manually"), color = Muted, style = MaterialTheme.typography.labelMedium)
             OutlinedTextField(

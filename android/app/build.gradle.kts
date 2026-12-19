@@ -20,8 +20,8 @@ android {
         applicationId = "app.remotedeck"
         minSdk = 26
         targetSdk = 34
-        versionCode = 43
-        versionName = "1.0.1"
+        versionCode = 44
+        versionName = "1.0.2"
     }
 
     signingConfigs {
@@ -63,6 +63,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // QR scanner UI from Google Play services: no camera permission, tiny.
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // ZXing scanner is bundled in the app, so pairing by QR works on phones without (or with old) Google Play services.
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")
 }

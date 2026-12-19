@@ -226,20 +226,22 @@ fun PrimaryButton(
     colors: List<Color> = listOf(Accent, Violet),
     /** Square box + outer frame, for standalone buttons in a header. Default: slanted single-border button. */
     framed: Boolean = false,
+    /** Smaller version for crowded header rows (e.g. 新對話 next to the list title; user found the full size too big). */
+    compact: Boolean = false,
 ) {
     val c = colors.first()
     val borderBrush = if (colors.size > 1) Brush.horizontalGradient(colors) else hGrad(c)
     OutlinedButton(
         onClick = onClick, enabled = enabled, shape = if (framed) BtnShape else ChamferM,
-        modifier = modifier.then(if (framed) Modifier.padding(4.dp) else Modifier).heightIn(min = 44.dp)
+        modifier = modifier.then(if (framed) Modifier.padding(4.dp) else Modifier).heightIn(min = if (compact) 34.dp else 44.dp)
             .then(if (enabled) (if (framed) Modifier.doubleFrame(c) else Modifier).neonGlow(c, if (framed) BtnShape else ChamferM)
                 .background(Brush.horizontalGradient(listOf(c.copy(alpha = 0.16f), (colors.getOrNull(1) ?: gradPartner(c)).copy(alpha = 0.05f))), if (framed) BtnShape else ChamferM) else Modifier),
         border = if (enabled) BorderStroke(1.5.dp, borderBrush) else BorderStroke(1.dp, Line),
         colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.Transparent, contentColor = c, disabledContentColor = Muted),
-        contentPadding = PaddingValues(horizontal = 16.dp),
+        contentPadding = if (compact) PaddingValues(horizontal = 10.dp, vertical = 0.dp) else PaddingValues(horizontal = 16.dp),
     ) {
-        if (icon != null) { Glyph(icon, size = 18); Spacer(Modifier.width(8.dp)) }
-        Text(text, fontWeight = FontWeight.SemiBold, style = LocalTextStyle.current.copy(shadow = if (enabled) neonShadow(c, 12f) else null))
+        if (icon != null) { Glyph(icon, size = if (compact) 15 else 18); Spacer(Modifier.width(if (compact) 5.dp else 8.dp)) }
+        Text(text, fontWeight = FontWeight.SemiBold, style = (if (compact) MaterialTheme.typography.labelLarge else LocalTextStyle.current).copy(shadow = if (enabled) neonShadow(c, 12f) else null))
     }
 }
 

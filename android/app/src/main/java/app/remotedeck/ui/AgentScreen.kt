@@ -116,7 +116,7 @@ private fun SessionList(state: AppState, agent: AgentState, title: String, modif
             IconButton(onClick = { searching = !searching; if (!searching) query = "" }) { Glyph(if (searching) R.drawable.ic_x else R.drawable.ic_search, tint = if (searching) ac else Muted) }
             // Tablet only: fold the list away (the same button at the chat's top-left brings it back).
             IconButton(onClick = { state.refreshSessions(agent) }) { Glyph(R.drawable.ic_refresh, tint = Muted) }
-            PrimaryButton(tr("新對話", "New chat"), onClick = onNew, icon = R.drawable.ic_plus, colors = listOf(ac), framed = true)
+            PrimaryButton(tr("新對話", "New chat"), onClick = onNew, icon = R.drawable.ic_plus, colors = listOf(ac), framed = true, compact = true)
             Spacer(Modifier.width(6.dp))
         }
         if (searching) {
