@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RemoteDeck 傳輸 tab: up arrow (phone → PC) and down arrow (PC → phone), same stroke and size, side by side. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2" android:strokeLineCap="square" android:strokeLineJoin="miter"
+        android:pathData="M8,20V4.5M3.5,9L8,4.5L12.5,9" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2" android:strokeLineCap="square" android:strokeLineJoin="miter"
+        android:pathData="M16,4V19.5M11.5,15L16,19.5L20.5,15" />
+</vector>

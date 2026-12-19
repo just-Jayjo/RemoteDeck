@@ -1,0 +1,1054 @@
+// RemoteDeck server: lets the Android app control this PC over Tailscale.
+// One file on purpose. Sections: config, http helpers, system, models, opencode, claude, routes.
+import http from 'node:http';
+import os from 'node:os';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn, execFile, spawnSync } from 'node:child_process';
+import QRCode from 'qrcode';
+import { fileURLToPath } from 'node:url';
+import { listSessions, getSessionMessages, query, deleteSession, renameSession } from '@anthropic-ai/claude-agent-sdk';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = path.join(HERE, 'config.json');
+
+// ---------- chat images ----------
+// Phone → PC: images attached to a chat message are saved here (Claude also gets them inline; OpenCode reads the path).
+// PC → phone: /api/image serves image files under the Coding folder, so pictures in chats show on the phone.
+const UPLOADS = path.join(HERE, 'uploads');
+const IMG_EXT = /\.(png|jpe?g|webp|gif|bmp)$/i;
+const IMG_NOTE = '[附圖]'; // marks an attached-image line in the prompt text; the phone shows it as a picture
+function saveImages(images) {
+  if (!Array.isArray(images) || !images.length) return [];
+  fs.mkdirSync(UPLOADS, { recursive: true });
+  return images.slice(0, 6).map((im, i) => {
+    const mime = /^image\/(png|jpeg|webp|gif)$/.test(im.mime) ? im.mime : 'image/jpeg';
+    const data = String(im.data || '').replace(/^data:[^,]+,/, '');
+    if (data.length > 12_000_000) throw new Error(t('圖片太大', 'Image too large'));
+    const file = path.join(UPLOADS, `${Date.now()}-${i}.${mime.split('/')[1].replace('jpeg', 'jpg')}`);
+    fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    return { file, mime, data };
+  });
+}
+/** Text sent to the agent: the user's words plus one marked line per attached image (absolute path). */
+function withImageNotes(text, saved) {
+  return [text || '', ...saved.map((x) => `${IMG_NOTE} ${x.file}`)].filter(Boolean).join('\n');
+}
+/** User text → parts: marked image lines become image parts, the rest stays text. */
+function textWithImages(text) {
+  const parts = []; const keep = [];
+  for (const line of String(text || '').split('\n')) {
+    const m = line.match(/^\[附圖\]\s*(?:請用 read 工具看這張圖：)?(.+)$/);
+    if (m && IMG_EXT.test(m[1].trim())) parts.push({ type: 'image', src: m[1].trim() });
+    else if (!line.startsWith('（上面［附圖］')) keep.push(line); // our note to the AI, not something the user typed
+  }
+  const t = keep.join('\n').trim();
+  return t ? [{ type: 'text', text: t }, ...parts] : parts;
+}
+/** Inline base64 image (Claude history) → cached file path the phone can fetch through /api/image. */
+function cacheInlineImage(src) {
+  try {
+    const data = src?.data; if (!data) return null;
+    const ext = (src.media_type || 'image/png').split('/')[1].replace('jpeg', 'jpg');
+    const dir = path.join(UPLOADS, 'cache'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, crypto.createHash('sha1').update(data).digest('hex').slice(0, 16) + '.' + ext);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    return file;
+  } catch { return null; }
+}
+function imageAllowed(p) {
+  const full = path.resolve(String(p || ''));
+  // Only images inside the project folders (or the shared transfer folder) can be fetched by the phone.
+  const roots = [...CFG.projects, SHARE_DIR].map((r) => path.resolve(r).toLowerCase() + '\\');
+  return IMG_EXT.test(full) && roots.some((r) => full.toLowerCase().startsWith(r)) && fs.existsSync(full);
+}
+
+// ---------- config ----------
+function loadConfig() {
+  let cfg = {};
+  if (fs.existsSync(CONFIG_PATH)) cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  const defaults = {
+    port: 7420,
+    token: crypto.randomBytes(18).toString('base64url'),
+    opencodePort: 4196,
+    opencodePassword: crypto.randomBytes(18).toString('base64url'),
+    // Directories offered when starting a new conversation from the phone.
+    // The first one is also where new conversations start by default. Edit config.json to add more.
+    projects: [os.homedir()],
+    // Optional local AI models shown on the main menu: { id, name, port, start: "path to a .bat that starts it" }.
+    models: [],
+    // Tailscale CGNAT range + IPv6 range + loopback. LAN addresses are refused on purpose.
+    allowLan: false,
+  };
+  const merged = { ...defaults, ...cfg };
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2));
+  return merged;
+}
+const CFG = loadConfig();
+// Messages shown on the phone follow the phone's language (sent as X-Lang); English by default.
+let UI_LANG = 'en';
+const t = (zh, en) => (UI_LANG === 'zh' ? zh : en);
+const VERSION = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version;
+const ROOT = CFG.projects[0] || os.homedir(); // default working folder
+
+// Mirror console output into server.log (UTF-8) so the hidden, auto-started server can be inspected.
+const LOG_PATH = path.join(HERE, 'server.log');
+for (const level of ['log', 'error']) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    orig(...args);
+    const line = args.map((a) => (a instanceof Error ? a.stack : typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+    try { fs.appendFileSync(LOG_PATH, `[${new Date().toISOString()}] ${line}\n`); } catch {}
+  };
+}
+
+// ---------- http helpers ----------
+function send(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(body);
+}
+async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const s = Buffer.concat(chunks).toString('utf8');
+  return s ? JSON.parse(s) : {};
+}
+function ipAllowed(addr) {
+  const a = (addr || '').replace(/^::ffff:/, '');
+  if (a === '127.0.0.1' || a === '::1') return true;
+  if (a.toLowerCase().startsWith('fd7a:115c:a1e0:')) return true;
+  const m = a.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const [o1, o2] = [Number(m[1]), Number(m[2])];
+  if (o1 === 100 && o2 >= 64 && o2 <= 127) return true; // Tailscale 100.64.0.0/10
+  if (CFG.allowLan && (o1 === 192 && o2 === 168 || o1 === 10)) return true;
+  return false;
+}
+const refusalSeen = new Map();
+/** Logs refused connections (at most once a minute per IP and reason) so failed pairing can be diagnosed from server.log. */
+function logRefusal(ip, why) {
+  const k = ip + why.split(' ')[0], now = Date.now();
+  if (now - (refusalSeen.get(k) || 0) < 60000) return;
+  refusalSeen.set(k, now);
+  console.log(`拒絕連線 ${ip}：${why}`);
+}
+function tokenOk(req) {
+  const h = req.headers['authorization'] || '';
+  const t = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const a = Buffer.from(t), b = Buffer.from(CFG.token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { windowsHide: true, timeout: 15000, ...opts }, (err, stdout, stderr) =>
+      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+  });
+}
+function portOpen(port) {
+  return new Promise((resolve) => {
+    const s = net.connect({ port, host: '127.0.0.1' });
+    s.setTimeout(800);
+    s.on('connect', () => { s.destroy(); resolve(true); });
+    s.on('timeout', () => { s.destroy(); resolve(false); });
+    s.on('error', () => resolve(false));
+  });
+}
+async function pidsOnPort(port) {
+  const r = await run('netstat', ['-ano', '-p', 'TCP']);
+  const pids = new Set();
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const p = line.trim().split(/\s+/);
+    if (p.length >= 5 && p[1].endsWith(':' + port) && /LISTEN/i.test(p[3])) pids.add(p[4]);
+  }
+  return [...pids];
+}
+const clip = (s, n = 4000) => (s && s.length > n ? s.slice(0, n) + '\n…（已截斷）' : s || '');
+
+// ---------- events (SSE to the app) ----------
+const clients = new Set();
+// Session lists are polled every 2-5 s by each open phone/tablet while a chat is open; Claude's list means reading
+// ~60 transcript files. Keep each list for 1.5 s and share in-flight requests; any change event drops the cache.
+const sessCache = new Map();
+function cachedSessions(name, b) {
+  const c = sessCache.get(name);
+  if (c && Date.now() - c.at < 1500) return c.p;
+  const p = b.sessions();
+  sessCache.set(name, { at: Date.now(), p });
+  p.catch(() => sessCache.delete(name));
+  return p;
+}
+function emit(ev) {
+  if (ev && ev.backend) sessCache.delete(ev.backend);
+  const line = `data: ${JSON.stringify(ev)}\n\n`;
+  for (const c of clients) c.write(line);
+}
+setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 20000);
+
+// ---------- AI finished / keep the PC awake while AI works ----------
+// 'done' events let the phone notify "reply ready" while the app is in the background (its watch service only
+// connects while a task runs). Windows idle-hibernates after 15 min without keyboard/mouse; an AI task started
+// from the phone gives no such input, so while anything is busy the input helper holds ES_SYSTEM_REQUIRED.
+async function sessionTitle(backend, sid) {
+  try { return (await cachedSessions(backend, BACKENDS[backend])).find((x) => x.id === sid)?.title || ''; } catch { return ''; }
+}
+async function emitDone(backend, sid, error) {
+  emit({ type: 'done', backend, sessionId: sid, title: await sessionTitle(backend, sid), error: error ? clip(String(error), 120) : undefined });
+}
+const ocWasBusy = new Set();
+const ocCheckTimers = new Map();
+// OpenCode: after a change event, look again 1.5 s later; busy -> idle means the reply is finished.
+function ocCheckDone(sid) {
+  clearTimeout(ocCheckTimers.get(sid));
+  ocCheckTimers.set(sid, setTimeout(async () => {
+    ocCheckTimers.delete(sid);
+    try {
+      const active = (await ocApi('GET', '/api/session/active')).data || {};
+      if (active[sid]) ocWasBusy.add(sid);
+      else if (ocWasBusy.delete(sid)) emitDone('opencode', sid);
+    } catch { /* OpenCode closed */ }
+  }, 1500));
+}
+async function busyInfo() {
+  let busy = 0, pending = 0;
+  for (const r of cl.runs.values()) if (r.busy) busy++;
+  pending += cl.pending.size;
+  if (ocWasBusy.size || oc.pending.size) {
+    try { busy += Object.keys((await ocApi('GET', '/api/session/active')).data || {}).length; } catch { /* closed */ }
+    pending += oc.pending.size;
+  }
+  return { busy, pending };
+}
+let keptAwake = false;
+setInterval(async () => {
+  const { busy } = await busyInfo().catch(() => ({ busy: 0 }));
+  const want = busy > 0;
+  if (want !== keptAwake) { keptAwake = want; try { inputHelper().stdin.write(`awake ${want ? 1 : 0}\n`); } catch { /* helper missing */ } }
+}, 30000);
+
+// ---------- system ----------
+let lastCpu = os.cpus();
+function cpuPercent() {
+  const now = os.cpus();
+  let idle = 0, total = 0;
+  now.forEach((c, i) => {
+    const p = lastCpu[i]?.times || c.times;
+    const d = (k) => c.times[k] - p[k];
+    const t = d('user') + d('nice') + d('sys') + d('idle') + d('irq');
+    total += t; idle += d('idle');
+  });
+  lastCpu = now;
+  return total > 0 ? Math.round(100 * (1 - idle / total)) : 0;
+}
+async function gpuInfo() {
+  const r = await run('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader,nounits']);
+  if (!r.ok) return null;
+  const [name, util, used, total, temp] = r.stdout.trim().split(/\s*,\s*/);
+  return { name, util: +util, memUsedMB: +used, memTotalMB: +total, tempC: +temp };
+}
+// Wake-on-LAN target: the wired adapter's MAC + its LAN broadcast. The phone caches this while the PC is awake.
+function wolInfo() {
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const i of list || []) {
+      if (i.family !== 'IPv4' || i.internal || !/^(192\.168|10\.|172\.(1[6-9]|2\d|3[01]))/.test(i.address)) continue;
+      if (/vmware|virtual|vEthernet|tailscale/i.test(name) || i.mac.startsWith('00:50:56')) continue;
+      const ip = i.address.split('.').map(Number), mask = i.netmask.split('.').map(Number);
+      const broadcast = ip.map((o, k) => (o | (~mask[k] & 255))).join('.');
+      return { mac: i.mac, lanIp: i.address, broadcast, adapter: name };
+    }
+  }
+  return null;
+}
+// ---- Remote keyboard/mouse: input\RemoteInput.exe (C#, SendInput) kept running, fed one command per line ----
+// A compiled helper instead of PowerShell Add-Type: antivirus (AMSI) blocks the PowerShell version.
+const INPUT_EXE = path.join(HERE, 'input', 'RemoteInput.exe');
+let inputProc = null;
+function inputHelper() {
+  if (inputProc && inputProc.exitCode === null && !inputProc.killed) return inputProc;
+  inputProc = spawn(INPUT_EXE, [], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+  inputProc.stderr.on('data', (d) => console.error('input:', d.toString().trim()));
+  inputProc.on('exit', () => { inputProc = null; });
+  inputProc.on('error', (e) => { console.error('input helper:', e.message); inputProc = null; });
+  return inputProc;
+}
+const N = '(?:0|1|0?\\.\\d+|1\\.0+)';
+const INPUT_RX = new RegExp(`^(?:move ${N} ${N}|(?:down|up) (?:left|right|middle)|click ${N} ${N} (?:left|right|middle)(?: 2)?|scroll -?\\d+(?:\\.\\d+)?(?: -?\\d+(?:\\.\\d+)?)?|key \\d{1,3} (?:down|up)|tap \\d{1,3}(?: \\d{1,3}){0,3}|text [A-Za-z0-9+/=]{1,8000})$`);
+function sendInput(cmds) {
+  const ok = cmds.filter((c) => typeof c === 'string' && INPUT_RX.test(c));
+  if (!ok.length) return 0;
+  inputHelper().stdin.write(ok.join('\n') + '\n');
+  return ok.length;
+}
+
+// ---- Live view: one ffmpeg process streams MJPEG frames (2 fps, 1024 px, ~50 KB) while someone is watching.
+// Each /api/screenshot?q=live returns the newest frame immediately instead of paying ~2 s of ffmpeg start-up.
+// The stream stops 8 s after the last request, so nothing runs (or costs data) when nobody looks.
+const live = { proc: null, frame: null, buf: Buffer.alloc(0), lastAsk: 0, waiters: [] };
+function liveStart() {
+  if (live.proc) return;
+  live.buf = Buffer.alloc(0);
+  live.proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'gdigrab', '-framerate', '2', '-i', 'desktop',
+    '-vf', "scale='min(1024,iw)':-2", '-q:v', '12', '-f', 'mjpeg', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  live.proc.stdout.on('data', (chunk) => {
+    live.buf = Buffer.concat([live.buf, chunk]);
+    // JPEG frames run from FFD8 to FFD9; entropy data byte-stuffs FF, so FFD9 only appears at a frame's end.
+    for (;;) {
+      const soi = live.buf.indexOf(Buffer.from([0xff, 0xd8]));
+      if (soi < 0) { live.buf = Buffer.alloc(0); break; }
+      const eoi = live.buf.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
+      if (eoi < 0) { if (soi > 0) live.buf = live.buf.subarray(soi); break; }
+      live.frame = live.buf.subarray(soi, eoi + 2);
+      live.buf = live.buf.subarray(eoi + 2);
+      for (const w of live.waiters.splice(0)) w(live.frame);
+    }
+  });
+  live.proc.on('exit', () => { live.proc = null; });
+}
+setInterval(() => { if (live.proc && Date.now() - live.lastAsk > 8000) { live.proc.kill(); live.proc = null; live.frame = null; } }, 2000);
+function liveFrame() {
+  live.lastAsk = Date.now();
+  liveStart();
+  if (live.frame) return Promise.resolve(live.frame);
+  return new Promise((resolve, reject) => {
+    live.waiters.push(resolve);
+    setTimeout(() => reject(new Error(t('即時畫面逾時', 'Screen capture timed out'))), 8000);
+  });
+}
+
+/** hq=false (default) is tuned for mobile data: 1280 px, JPEG q10, about 70–120 KB. hq=true: 1920 px, q5, about 250–350 KB. */
+async function screenshot(hq = false, live = false) {
+  const out = path.join(os.tmpdir(), 'remotedeck-shot.jpg');
+  // ffmpeg gdigrab instead of a PowerShell screen grab: antivirus (AMSI) blocks the PowerShell version.
+  try { fs.unlinkSync(out); } catch {}
+  const r = await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-probesize', '32', '-analyzeduration', '0', '-framerate', '1', '-f', 'gdigrab', '-i', 'desktop', '-frames:v', '1', '-vf', hq ? "scale='min(1920,iw)':-2" : live ? "scale='min(1024,iw)':-2" : "scale='min(1280,iw)':-2", '-q:v', hq ? '5' : live ? '12' : '10', '-y', out]);
+  if (!r.ok || !fs.existsSync(out)) throw new Error(t('截圖失敗：', 'Screenshot failed: ') + clip(r.stderr, 200));
+  return fs.readFileSync(out);
+}
+// ---------- home wake relay ----------
+// An old phone left at home on Wi-Fi (RemoteDeck "家中喚醒中繼" on) reports its Tailscale address here while the PC
+// is awake. The phone outside reads it from /api/status, so when the PC sleeps it can ask the relay to send the
+// Wake-on-LAN packet inside the home network (a WoL packet cannot come in from the internet).
+const RELAY_PATH = path.join(HERE, 'relay.json');
+let relay = (() => { try { return JSON.parse(fs.readFileSync(RELAY_PATH, 'utf8')); } catch { return null; } })();
+function setRelay(addr, name) {
+  if (typeof addr !== 'string' || !/^100\.\d+\.\d+\.\d+:\d{2,5}$/.test(addr)) throw new Error(t('中繼位址格式不對', 'Invalid relay address'));
+  relay = { addr, name: String(name || '').slice(0, 60), seen: Date.now() };
+  try { fs.writeFileSync(RELAY_PATH, JSON.stringify(relay)); } catch {}
+  return { ok: true };
+}
+
+async function status() {
+  const models = await Promise.all(CFG.models.map(async (m) => ({ id: m.id, name: m.name, port: m.port, running: await portOpen(m.port) })));
+  return {
+    host: os.hostname(),
+    uptimeSec: Math.round(os.uptime()),
+    cpu: cpuPercent(),
+    ramUsedMB: Math.round((os.totalmem() - os.freemem()) / 1048576),
+    ramTotalMB: Math.round(os.totalmem() / 1048576),
+    gpu: await gpuInfo(),
+    models,
+    opencode: { running: await portOpen(CFG.opencodePort) },
+    backends: HAS,
+    projects: CFG.projects,
+    wol: wolInfo(),
+    relay,
+  };
+}
+
+// ---------- local models ----------
+async function modelStart(m) {
+  if (await portOpen(m.port)) return { ok: true, already: true };
+  if (!fs.existsSync(m.start)) return { ok: false, error: t('找不到啟動檔：', 'Start file not found: ') + m.start };
+  spawn('cmd.exe', ['/c', 'start', '""', '/min', m.start], { detached: true, stdio: 'ignore', cwd: path.dirname(m.start) }).unref();
+  return { ok: true };
+}
+async function modelStop(m) {
+  const pids = await pidsOnPort(m.port);
+  for (const pid of pids) await run('taskkill', ['/PID', pid, '/T', '/F']);
+  return { ok: true, killed: pids.length };
+}
+async function modelChat(m, body, res) {
+  let modelId = body.model;
+  if (!modelId) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${m.port}/v1/models`);
+      modelId = (await r.json()).data?.[0]?.id;
+    } catch { /* fall through */ }
+  }
+  const upstream = await fetch(`http://127.0.0.1:${m.port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: modelId || 'local', messages: body.messages, stream: true }),
+  });
+  res.writeHead(upstream.status, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+  for await (const chunk of upstream.body) res.write(chunk);
+  res.end();
+}
+
+// ---------- OpenCode backend ----------
+const oc = {
+  proc: null,
+  base: `http://127.0.0.1:${CFG.opencodePort}`,
+  auth: 'Basic ' + Buffer.from('opencode:' + CFG.opencodePassword).toString('base64'),
+  pending: new Map(), // id -> unified pending item
+};
+// Prefer the real exe so no shell is involved; fall back to the npm shim on PATH.
+const OPENCODE_EXE = [path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')].find((p) => fs.existsSync(p));
+// Which AI tools this PC has. The app hides the tab of a tool that is not installed (other people's PCs).
+const HAS = {
+  opencode: !!OPENCODE_EXE || spawnSync('where', ['opencode'], { windowsHide: true }).status === 0,
+  claude: fs.existsSync(path.join(os.homedir(), '.claude')),
+};
+async function ocEnsure() {
+  if (await portOpen(CFG.opencodePort)) { ocEvents(); return; }
+  oc.proc = spawn(OPENCODE_EXE || 'opencode', ['serve', '--port', String(CFG.opencodePort), '--hostname', '127.0.0.1'], {
+    cwd: ROOT, shell: !OPENCODE_EXE, windowsHide: true, stdio: 'ignore',
+    env: { ...process.env, OPENCODE_SERVER_PASSWORD: CFG.opencodePassword },
+  });
+  oc.proc.on('exit', () => { oc.proc = null; });
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (await portOpen(CFG.opencodePort)) { ocEvents(); return; }
+  }
+  throw new Error(t('OpenCode 伺服器啟動逾時', 'OpenCode did not start in time'));
+}
+/**
+ * The models the OpenCode desktop app shows in its picker: the ones marked "show" in its model settings, its
+ * recent ones, the configured default, and every model of a provider written by hand in opencode.json
+ * (local servers, cloud providers). Models marked "hide" are left out. Returns null if the desktop settings can't be read.
+ */
+function ocVisibleModels() {
+  try {
+    const keep = new Set();
+    const g = JSON.parse(fs.readFileSync(path.join(process.env.APPDATA || '', 'ai.opencode.desktop', 'opencode.global.dat'), 'utf8'));
+    const m = JSON.parse(g.model || '{}');
+    const hidden = new Set();
+    for (const u of m.user || []) (u.visibility === 'hide' ? hidden : keep).add(`${u.providerID}/${u.modelID}`);
+    for (const u of m.recent || []) keep.add(`${u.providerID}/${u.modelID}`);
+    try {
+      const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.config', 'opencode', 'opencode.json'), 'utf8'));
+      if (c.model) keep.add(c.model);
+      for (const [pid, prov] of Object.entries(c.provider || {})) for (const mid of Object.keys(prov.models || {})) keep.add(`${pid}/${mid}`);
+    } catch {}
+    for (const h of hidden) keep.delete(h);
+    return keep;
+  } catch { return null; }
+}
+
+async function ocApi(method, p, body) {
+  await ocEnsure();
+  const r = await fetch(oc.base + p, {
+    method,
+    headers: { Authorization: oc.auth, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`OpenCode ${r.status}: ${clip(text, 300)}`);
+  return text ? JSON.parse(text) : {};
+}
+let ocEventsRunning = false;
+async function ocEvents() {
+  if (ocEventsRunning) return;
+  ocEventsRunning = true;
+  while (true) {
+    try {
+      const r = await fetch(oc.base + '/api/event', { headers: { Authorization: oc.auth } });
+      let buf = '';
+      const dec = new TextDecoder(); // streaming decode so a multi-byte character split across chunks stays intact
+      for await (const chunk of r.body) {
+        buf += dec.decode(chunk, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) ocHandleEvent(JSON.parse(dataLine.slice(6)));
+        }
+      }
+    } catch { /* reconnect below */ }
+    if (!(await portOpen(CFG.opencodePort))) { ocEventsRunning = false; return; }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+function ocPermToPending(p) {
+  const detail = [p.message, ...(p.resources || [])].filter(Boolean).join('\n');
+  return {
+    id: p.id, backend: 'opencode', sessionId: p.sessionID, kind: 'permission',
+    title: t(`OpenCode 要執行：${p.action}`, `OpenCode wants to run: ${p.action}`), detail: clip(detail, 1500),
+    options: [{ id: 'once', label: t('允許一次', 'Allow once') }, { id: 'always', label: t('一律允許', 'Always allow') }, { id: 'reject', label: t('拒絕', 'Deny') }],
+  };
+}
+function ocFormToPending(f) {
+  return {
+    id: f.id, backend: 'opencode', sessionId: f.sessionID, kind: 'form', title: f.title || t('OpenCode 有問題要問你', 'OpenCode has a question'),
+    fields: (f.fields || []).filter((x) => !x.hidden).map((x) => ({
+      key: x.key, title: x.title || x.key, description: x.description || '',
+      type: x.type === 'multiselect' ? 'multi' : x.type === 'boolean' ? 'boolean' : (x.type === 'number' || x.type === 'integer') ? 'number' : x.options?.length ? 'single' : 'text',
+      options: (x.options || []).map((o) => ({ value: o.value, label: o.label, description: o.description || '' })),
+      custom: x.custom !== false,
+    })),
+  };
+}
+function ocHandleEvent(ev) {
+  const t = ev.type || '';
+  const d = ev.data || {};
+  if (t === 'permission.asked' && d.id) { const p = ocPermToPending(d); oc.pending.set(p.id, p); emit({ type: 'pending', added: true, backend: 'opencode', sessionId: p.sessionId }); return; }
+  if (t === 'form.created' && d.id) { const p = ocFormToPending(d); oc.pending.set(p.id, p); emit({ type: 'pending', added: true, backend: 'opencode', sessionId: p.sessionId }); return; }
+  if (/^(permission\.(replied|rejected)|form\.(replied|cancelled))$/.test(t)) {
+    const id = d.id || d.requestID || d.formID;
+    if (id) oc.pending.delete(id);
+    emit({ type: 'pending', backend: 'opencode', sessionId: d.sessionID });
+    return;
+  }
+  const sid = d.sessionID || d.session?.id || (t.startsWith('session.') ? d.id : undefined);
+  if (sid && /^(session|message)\./.test(t) && t !== 'message.part.delta') { emit({ type: 'changed', backend: 'opencode', sessionId: sid }); ocCheckDone(sid); }
+}
+function ocMapMessage(m) {
+  if (m.type === 'user') return { id: m.id, role: 'user', time: m.time?.created, parts: textWithImages(m.text) };
+  if (m.type !== 'assistant') return null;
+  const parts = [];
+  for (const c of m.content || []) {
+    if (c.type === 'text') parts.push({ type: 'text', text: c.text });
+    else if (c.type === 'reasoning') parts.push({ type: 'reasoning', text: c.text });
+    else if (c.type === 'tool') {
+      const out = (c.state?.content || []).filter((x) => x.type === 'text').map((x) => x.text).join('\n');
+      parts.push({ type: 'tool', tool: c.name, input: clip(JSON.stringify(c.state?.input ?? {}), 600), status: c.state?.status || '', output: clip(out, 2000) });
+    }
+  }
+  return { id: m.id, role: 'assistant', time: m.time?.created, model: m.model?.id, parts };
+}
+const opencode = {
+  async sessions() {
+    const [list, active] = await Promise.all([ocApi('GET', '/api/session?limit=200'), ocApi('GET', '/api/session/active').catch(() => ({ data: {} }))]);
+    // Sub-agent runs (@explore / @general) are children of a real conversation: keep them out of the list.
+    return list.data.filter((s) => !s.parentID).map((s) => ({ id: s.id, title: s.title || t('(未命名)', '(untitled)'), updated: s.time?.updated, cwd: s.location?.directory, model: s.model ? `${s.model.providerID}/${s.model.id}` : '', busy: !!active.data?.[s.id] }));
+  },
+  async messages(id) {
+    const r = await ocApi('GET', `/api/session/${id}/message?limit=150&order=desc`);
+    return r.data.reverse().map(ocMapMessage).filter(Boolean);
+  },
+  async create({ cwd, text, model, images }) {
+    const body = { location: { directory: cwd || ROOT } };
+    if (model) { const [providerID, ...rest] = model.split('/'); body.model = { providerID, id: rest.join('/') }; }
+    const s = (await ocApi('POST', '/api/session', body)).data;
+    if (text || images?.length) await this.prompt(s.id, { text, images });
+    return { id: s.id };
+  },
+  async prompt(id, { text, images }) {
+    // OpenCode gets the image as a file path; its read tool shows images to vision-capable models.
+    const saved = saveImages(images);
+    const body = saved.length ? withImageNotes(text, saved) + '\n（上面［附圖］是使用者從手機傳來的圖片，請用 read 工具打開來看。）' : text;
+    await ocApi('POST', `/api/session/${id}/prompt`, { text: body }); ocWasBusy.add(id); return { ok: true };
+  },
+  async interrupt(id) { await ocApi('POST', `/api/session/${id}/interrupt`); return { ok: true }; },
+  // OpenCode v2 API (the old /session/<id> answers 405). Also removes its sub-agent sessions.
+  async rename(id, title) {
+    await ocApi('PATCH', `/api/session/${id}`, { title });
+    emit({ type: 'changed', backend: 'opencode', sessionId: id });
+    return { ok: true };
+  },
+  async remove(id) {
+    await ocApi('DELETE', `/api/session/${id}`);
+    emit({ type: 'changed', backend: 'opencode', sessionId: id });
+    return { ok: true };
+  },
+  async pending(sessionId) {
+    if (sessionId) {
+      const [perms, forms] = await Promise.all([
+        ocApi('GET', `/api/session/${sessionId}/permission`).catch(() => ({ data: [] })),
+        ocApi('GET', `/api/session/${sessionId}/form`).catch(() => ({ data: [] })),
+      ]);
+      for (const p of perms.data || []) oc.pending.set(p.id, ocPermToPending(p));
+      for (const f of forms.data || []) oc.pending.set(f.id, ocFormToPending(f));
+    }
+    return [...oc.pending.values()].filter((p) => !sessionId || p.sessionId === sessionId);
+  },
+  async answer(pid, body) {
+    const p = oc.pending.get(pid);
+    if (!p) throw new Error(t('這個問題已經不存在（可能在電腦上回答過了）', 'This question is gone (maybe answered on the PC)'));
+    if (p.kind === 'permission') await ocApi('POST', `/api/session/${p.sessionId}/permission/${pid}/reply`, { decision: body.optionId || 'reject' });
+    else await ocApi('POST', `/api/session/${p.sessionId}/form/${pid}/reply`, { answer: body.answers || {} });
+    oc.pending.delete(pid);
+    emit({ type: 'pending', backend: 'opencode', sessionId: p.sessionId });
+    return { ok: true };
+  },
+  async models() {
+    const r = await ocApi('GET', '/api/model');
+    const all = r.data.map((m) => ({ id: `${m.providerID}/${m.id}`, name: m.name || m.id, provider: m.providerID }));
+    // Every model OpenCode can use. The ones shown in the OpenCode desktop app (or, without it, none) come first
+    // as "common"; the rest follow, so nothing is hidden (user asked).
+    const keep = ocVisibleModels();
+    const tagged = all.map((m) => ({ ...m, common: !!keep?.has(m.id) }));
+    return tagged.sort((a, b) => (b.common - a.common) || a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
+  },
+  async setModel(id, { model }) {
+    const [providerID, ...rest] = model.split('/');
+    await ocApi('POST', `/api/session/${id}/model`, { model: { providerID, id: rest.join('/') } });
+    return { ok: true };
+  },
+};
+
+// ---------- Claude Code backend ----------
+const cl = {
+  runs: new Map(),     // sessionId -> { q, push, busy, lastUsed, model }
+  pending: new Map(),  // id -> { item, resolve, input, suggestions }
+  cwdOf: new Map(),    // sessionId -> cwd
+  modelOf: new Map(),  // sessionId -> model alias
+};
+function inputQueue() {
+  const items = []; let wake = null; let closed = false;
+  return {
+    push(m) { items.push(m); wake?.(); },
+    close() { closed = true; wake?.(); },
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        while (items.length) yield items.shift();
+        if (closed) return;
+        await new Promise((r) => { wake = r; });
+        wake = null;
+      }
+    },
+  };
+}
+function summarizeInput(tool, input) {
+  if (input.command) return String(input.command);
+  if (input.file_path) return `${input.file_path}${input.old_string ? t('\n（修改內容）', '\n(edit)') : ''}`;
+  if (input.url) return String(input.url);
+  if (input.pattern) return String(input.pattern);
+  return clip(JSON.stringify(input, null, 1), 1200);
+}
+function makeCanUseTool(getSid) {
+  return (toolName, input, opts) => new Promise((resolve) => {
+    const id = 'clp_' + crypto.randomBytes(6).toString('hex');
+    const sessionId = getSid();
+    let item;
+    if (toolName === 'AskUserQuestion') {
+      item = {
+        id, backend: 'claude', sessionId, kind: 'form', title: t('Claude 有問題要問你', 'Claude has a question'),
+        fields: (input.questions || []).map((q) => ({
+          key: q.question, title: q.question, description: q.header || '', type: q.multiSelect ? 'multi' : 'single',
+          options: (q.options || []).map((o) => ({ value: o.label, label: o.label, description: o.description || '' })), custom: true,
+        })),
+      };
+    } else {
+      item = {
+        id, backend: 'claude', sessionId, kind: 'permission',
+        title: opts.title || t(`Claude 要使用 ${toolName}`, `Claude wants to use ${toolName}`), detail: clip(summarizeInput(toolName, input), 1500),
+        options: [{ id: 'once', label: t('允許一次', 'Allow once') }, ...(opts.suggestions?.length ? [{ id: 'always', label: t('這次對話都允許', 'Allow for this chat') }] : []), { id: 'reject', label: t('拒絕', 'Deny') }],
+      };
+    }
+    cl.pending.set(id, { item, resolve, input, suggestions: opts.suggestions });
+    opts.signal?.addEventListener('abort', () => { cl.pending.delete(id); emit({ type: 'pending', backend: 'claude', sessionId }); });
+    emit({ type: 'pending', added: true, backend: 'claude', sessionId });
+  });
+}
+function startClaudeRun({ resume, cwd, model }) {
+  const queue = inputQueue();
+  const run = { push: queue.push.bind(queue), close: queue.close.bind(queue), busy: false, lastUsed: Date.now(), sessionId: resume, q: null };
+  run.q = query({
+    prompt: queue,
+    options: {
+      cwd: cwd || ROOT,
+      ...(resume ? { resume } : {}),
+      ...(model && model !== 'default' ? { model } : {}),
+      canUseTool: makeCanUseTool(() => run.sessionId),
+      permissionMode: 'default',
+      settingSources: ['user', 'project', 'local'],
+      systemPrompt: { type: 'preset', preset: 'claude_code' },
+    },
+  });
+  (async () => {
+    try {
+      for await (const m of run.q) {
+        if (m.session_id && !run.sessionId) { run.sessionId = m.session_id; cl.runs.set(m.session_id, run); cl.cwdOf.set(m.session_id, cwd); }
+        if (m.type === 'result') { run.busy = false; run.lastError = m.is_error ? (m.result || m.subtype) : undefined; if (run.sessionId) emitDone('claude', run.sessionId, run.lastError); }
+        if (run.sessionId) emit({ type: 'changed', backend: 'claude', sessionId: run.sessionId, error: run.lastError });
+      }
+    } catch (e) {
+      run.lastError = String(e.message || e);
+      emit({ type: 'changed', backend: 'claude', sessionId: run.sessionId, error: run.lastError });
+    } finally {
+      run.busy = false;
+      if (run.sessionId) cl.runs.delete(run.sessionId);
+    }
+  })();
+  return run;
+}
+// Close runs idle for 15 minutes so the CLI process does not linger.
+setInterval(() => {
+  for (const [sid, r] of cl.runs) if (!r.busy && Date.now() - r.lastUsed > 15 * 60 * 1000) { r.close(); cl.runs.delete(sid); }
+}, 60000);
+function userMsg(text, saved = []) {
+  // Claude sees attached images directly (image blocks); the marked path lines let the phone show them in history.
+  const content = saved.length
+    ? [...saved.map((x) => ({ type: 'image', source: { type: 'base64', media_type: x.mime, data: x.data } })), { type: 'text', text: withImageNotes(text, saved) }]
+    : text;
+  return { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
+}
+function clMapMessages(list) {
+  const out = []; const toolById = new Map();
+  for (const m of list) {
+    const msg = m.message || {};
+    const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
+    if (m.type === 'user') {
+      const texts = []; const imgs = [];
+      for (const c of content) {
+        if (c.type === 'image') { const f = cacheInlineImage(c.source); if (f) imgs.push(f); continue; }
+        if (c.type === 'tool_result') {
+          const part = toolById.get(c.tool_use_id);
+          if (part) {
+            const t = typeof c.content === 'string' ? c.content : (c.content || []).filter((x) => x.type === 'text').map((x) => x.text).join('\n');
+            part.output = clip(t, 2000); part.status = c.is_error ? 'error' : 'completed';
+          }
+        } else if (c.type === 'text' && !/^<(system-reminder|command-|local-command)/.test(c.text.trim())) texts.push(c.text);
+      }
+      if (texts.length || imgs.length) {
+        let parts = textWithImages(texts.join('\n'));
+        // Our own uploads appear twice (inline block + marked path line): keep the path version only.
+        const named = parts.filter((x) => x.type === 'image').length;
+        if (!named) parts = [...parts, ...imgs.map((f) => ({ type: 'image', src: f }))];
+        out.push({ id: m.uuid, role: 'user', parts });
+      }
+    } else if (m.type === 'assistant') {
+      const parts = [];
+      for (const c of content) {
+        if (c.type === 'text' && c.text.trim()) parts.push({ type: 'text', text: c.text });
+        else if (c.type === 'thinking' && c.thinking) parts.push({ type: 'reasoning', text: c.thinking });
+        else if (c.type === 'tool_use') {
+          const part = { type: 'tool', tool: c.name, input: clip(summarizeInput(c.name, c.input || {}), 600), status: 'running', output: '' };
+          toolById.set(c.id, part); parts.push(part);
+        }
+      }
+      if (!parts.length) continue;
+      // The JSONL splits one reply into several entries; merge consecutive assistant entries.
+      const prev = out[out.length - 1];
+      if (prev && prev.role === 'assistant') prev.parts.push(...parts);
+      else out.push({ id: m.uuid, role: 'assistant', model: msg.model, parts });
+    }
+  }
+  return out;
+}
+const claude = {
+  async sessions() {
+    const all = (await listSessions({ limit: 60, includeProgrammatic: true })).filter((s) => !s.archived);
+    // A long chat that Claude continues gets a new session with the same name (and no first prompt), so the list
+    // showed it twice or more. Keep only the newest part of each named chat, like the Claude desktop app does.
+    // The continued part often has no cwd: take it from an older part so replies run in the right folder.
+    const byTitle = new Map();
+    for (const s of all) {
+      if (!s.customTitle) continue;
+      const g = byTitle.get(s.customTitle) || []; g.push(s); byTitle.set(s.customTitle, g);
+    }
+    const list = all.filter((s) => {
+      if (!s.customTitle) return true;
+      const g = byTitle.get(s.customTitle);
+      const newest = g.reduce((a, b) => (b.lastModified > a.lastModified ? b : a));
+      if (s !== newest) return false;
+      if (!s.cwd) s.cwd = g.find((x) => x.cwd)?.cwd;
+      return true;
+    });
+    return list.map((s) => {
+      cl.cwdOf.set(s.sessionId, s.cwd);
+      return { id: s.sessionId, title: s.customTitle || s.summary || t('(未命名)', '(untitled)'), updated: s.lastModified, cwd: s.cwd, model: cl.modelOf.get(s.sessionId) || '', busy: !!cl.runs.get(s.sessionId)?.busy };
+    });
+  },
+  async messages(id) {
+    const list = await getSessionMessages(id, {});
+    return clMapMessages(list.slice(-300));
+  },
+  async create({ cwd, text, model, images }) {
+    const run = startClaudeRun({ cwd, model });
+    run.busy = true; run.push(userMsg(text || (images?.length ? '' : '你好'), saveImages(images)));
+    for (let i = 0; i < 120 && !run.sessionId; i++) {
+      if (run.lastError) throw new Error(run.lastError);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!run.sessionId) throw new Error(t('Claude 沒有回應（可能尚未登入：在電腦上執行 claude auth login）', 'Claude did not answer (maybe not signed in: run claude auth login on the PC)'));
+    if (model) cl.modelOf.set(run.sessionId, model);
+    return { id: run.sessionId };
+  },
+  async prompt(id, { text, images }) {
+    const saved = saveImages(images);
+    let run = cl.runs.get(id);
+    if (!run) {
+      if (!cl.cwdOf.has(id)) await claude.sessions();
+      run = startClaudeRun({ resume: id, cwd: cl.cwdOf.get(id), model: cl.modelOf.get(id) });
+      cl.runs.set(id, run);
+    }
+    run.busy = true; run.lastUsed = Date.now(); run.push(userMsg(text, saved));
+    emit({ type: 'changed', backend: 'claude', sessionId: id });
+    return { ok: true };
+  },
+  async interrupt(id) { const r = cl.runs.get(id); if (r) await r.q.interrupt().catch(() => {}); return { ok: true }; },
+  // Stops a running turn first, then deletes the transcript (SDK deleteSession searches all project folders).
+  // Same title the desktop app shows (the SDK writes it into the session file).
+  async rename(id, title) {
+    if (!cl.cwdOf.has(id)) await claude.sessions();
+    await renameSession(id, title, cl.cwdOf.has(id) ? { dir: cl.cwdOf.get(id) } : undefined);
+    emit({ type: 'changed', backend: 'claude', sessionId: id });
+    return { ok: true };
+  },
+  async remove(id) {
+    const r = cl.runs.get(id);
+    if (r) { await r.q.interrupt().catch(() => {}); r.close?.(); cl.runs.delete(id); }
+    await deleteSession(id, cl.cwdOf.has(id) ? { dir: cl.cwdOf.get(id) } : undefined);
+    cl.cwdOf.delete(id); cl.modelOf.delete(id);
+    emit({ type: 'changed', backend: 'claude', sessionId: id });
+    return { ok: true };
+  },
+  async pending(sessionId) {
+    return [...cl.pending.values()].map((p) => p.item).filter((p) => !sessionId || p.sessionId === sessionId);
+  },
+  async answer(pid, body) {
+    const p = cl.pending.get(pid);
+    if (!p) throw new Error(t('這個問題已經不存在', 'This question is gone'));
+    cl.pending.delete(pid);
+    if (p.item.kind === 'form') {
+      const answers = {};
+      for (const [k, v] of Object.entries(body.answers || {})) answers[k] = Array.isArray(v) ? v.join(', ') : String(v);
+      p.resolve({ behavior: 'allow', updatedInput: { ...p.input, answers } });
+    } else if (body.optionId === 'reject') {
+      p.resolve({ behavior: 'deny', message: body.message || t('使用者在手機上拒絕了', 'The user denied this on the phone') });
+    } else {
+      p.resolve({ behavior: 'allow', ...(body.optionId === 'always' && p.suggestions ? { updatedPermissions: p.suggestions } : {}) });
+    }
+    emit({ type: 'pending', backend: 'claude', sessionId: p.item.sessionId });
+    return { ok: true };
+  },
+  // The aliases first (they always point at the newest model), then every model Claude Code offers this account.
+  async models() {
+    const common = [{ id: 'default', name: t('預設', 'Default'), common: true }, { id: 'opus', name: 'Opus', common: true },
+      { id: 'sonnet', name: 'Sonnet', common: true }, { id: 'haiku', name: 'Haiku', common: true }];
+    const more = (await claudeModelList()).filter((m) => !common.some((c) => c.id === m.value))
+      .map((m) => ({ id: m.value, name: m.displayName || m.value, common: false }));
+    return [...common, ...more];
+  },
+  async setModel(id, { model }) {
+    cl.modelOf.set(id, model);
+    const r = cl.runs.get(id);
+    if (r) await r.q.setModel(model === 'default' ? undefined : model).catch(() => {});
+    return { ok: true };
+  },
+};
+const BACKENDS = { opencode, claude };
+
+// Claude Code's own model list. Asking needs a short-lived Claude Code process (no prompt is sent, so it costs
+// nothing); the answer is kept for 6 hours. Falls back to the known current models if that fails.
+let clModels = null;
+async function claudeModelList() {
+  if (clModels && Date.now() - clModels.at < 6 * 3600_000) return clModels.list;
+  const fallback = ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].map((v) => ({ value: v, displayName: v }));
+  const input = inputQueue();
+  try {
+    const q = query({ prompt: input, options: { cwd: ROOT, settingSources: ['user'] } });
+    const list = await Promise.race([q.supportedModels(), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 20000))]);
+    clModels = { at: Date.now(), list };
+    return list;
+  } catch (e) {
+    console.error('claude models:', e.message || e);
+    return fallback;
+  } finally {
+    input.close();
+  }
+}
+
+// ---------- clipboard & files ----------
+// Clipboard goes through PowerShell with base64 both ways, so Chinese text survives the console code page.
+async function getClipboard() {
+  const r = await run('powershell', ['-NoProfile', '-STA', '-Command', '$t = Get-Clipboard -Raw; if ($t) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }']);
+  return Buffer.from((r.stdout || '').trim(), 'base64').toString('utf8');
+}
+async function setClipboard(text) {
+  const b64 = Buffer.from(String(text), 'utf8').toString('base64');
+  const args = ['-NoProfile', '-STA', '-Command', `Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')))`];
+  // Another app (clipboard history, a password manager) may hold the clipboard for a moment: retry once.
+  let r = await run('powershell', args);
+  if (!r.ok) { await new Promise((ok) => setTimeout(ok, 400)); r = await run('powershell', args); }
+  if (!r.ok) throw new Error(t('剪貼簿寫入失敗：', 'Could not write the clipboard: ') + clip(r.stderr || r.stdout, 300));
+}
+// One shared folder: files sent from the phone land here, and the phone can download anything put here.
+const SHARE_DIR = path.join(os.homedir(), 'Downloads', 'RemoteDeck');
+function safeName(n) {
+  const b = path.basename(String(n || '')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 150);
+  return b || 'file';
+}
+function freeName(n) {
+  const ext = path.extname(n), stem = n.slice(0, n.length - ext.length);
+  let c = n, i = 1;
+  while (fs.existsSync(path.join(SHARE_DIR, c))) c = `${stem} (${i++})${ext}`;
+  return c;
+}
+function listShare() {
+  fs.mkdirSync(SHARE_DIR, { recursive: true });
+  return fs.readdirSync(SHARE_DIR, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => {
+    const st = fs.statSync(path.join(SHARE_DIR, d.name));
+    return { name: d.name, size: st.size, mtime: st.mtimeMs };
+  }).sort((a, b) => b.mtime - a.mtime).slice(0, 200);
+}
+
+// ---------- pinned chats ----------
+// The PC holds the one list of pinned chats, so phone and tablet show the same pins (user: "the PC's copy wins").
+// The desktop Claude / OpenCode apps keep their own pins internally (not in readable files), so they are not linked.
+const PINS_FILE = path.join(HERE, 'pins.json');
+function readPins() {
+  try { const j = JSON.parse(fs.readFileSync(PINS_FILE, 'utf8')); return { opencode: j.opencode || [], claude: j.claude || [], set: true }; }
+  catch { return { opencode: [], claude: [], set: false }; }
+}
+function writePins(p) {
+  fs.writeFileSync(PINS_FILE, JSON.stringify({ opencode: [...new Set(p.opencode)].slice(0, 500), claude: [...new Set(p.claude)].slice(0, 500) }));
+  emit({ type: 'pins' });
+}
+
+// ---------- pairing ----------
+function tailscaleIp() {
+  for (const list of Object.values(os.networkInterfaces())) for (const i of list || []) {
+    const m = i.family === 'IPv4' && i.address.match(/^100\.(\d+)\./);
+    if (m && +m[1] >= 64 && +m[1] <= 127) return i.address;
+  }
+  return null;
+}
+// ---------- routes ----------
+const server = http.createServer(async (req, res) => {
+  const ip = req.socket.remoteAddress;
+  if (!ipAllowed(ip)) { logRefusal(ip, 'IP 不在 Tailscale 範圍'); res.writeHead(403); res.end(); return; }
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  if (p === '/api/ping') return send(res, 200, { ok: true, app: 'RemoteDeck' });
+  // Pairing page: only on this PC itself (opened by the installer / 顯示配對碼.bat), never over the network.
+  const local = /^(::ffff:)?127\.0\.0\.1$|^::1$/.test(ip);
+  // For the RemoteDeck.exe window (this PC only): pairing info and the QR code as PNG.
+  if (p === '/local/info' && local) {
+    const tip = tailscaleIp();
+    return send(res, 200, { host: tip ? `${tip}:${CFG.port}` : '', token: CFG.token, tailscale: !!tip, port: CFG.port, backends: HAS, version: VERSION, shareDir: SHARE_DIR });
+  }
+  if (p === '/local/qr.png' && local) {
+    const tip = tailscaleIp();
+    if (!tip) { res.writeHead(404); res.end(); return; }
+    const link = `remotedeck://pair?host=${encodeURIComponent(`${tip}:${CFG.port}`)}&token=${encodeURIComponent(CFG.token)}`;
+    const png = await QRCode.toBuffer(link, { type: 'png', margin: 2, width: 360, color: { dark: '#0c1118', light: '#ffffff' } });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }); res.end(png); return;
+  }
+  if (req.headers['x-lang'] === 'zh' || req.headers['x-lang'] === 'en') UI_LANG = req.headers['x-lang'];
+  if (!tokenOk(req)) { logRefusal(ip, '連線碼錯誤 ' + p); return send(res, 401, { error: t('連線碼錯誤', 'Wrong code') }); }
+  try {
+    if (p === '/api/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+      res.write(': hello\n\n');
+      clients.add(res);
+      req.on('close', () => clients.delete(res));
+      return;
+    }
+    if (p === '/api/status' && req.method === 'GET') return send(res, 200, await status());
+    if (p === '/api/input' && req.method === 'POST') {
+      const body = await readBody(req);
+      return send(res, 200, { ok: true, sent: sendInput(Array.isArray(body.cmds) ? body.cmds.slice(0, 200) : []) });
+    }
+    if (p === '/api/screenshot' && req.method === 'GET') {
+      const q = url.searchParams.get('q');
+      const img = q === 'live' ? await liveFrame() : await screenshot(q === 'hq');
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': img.length, 'Cache-Control': 'no-store' });
+      return res.end(img);
+    }
+    if (p === '/api/sleep' && req.method === 'POST') {
+      send(res, 200, { ok: true });
+      // Delay so the reply reaches the phone before the network goes down.
+      // Hibernate (S4), not standby: this PC only has Modern Standby (S0ix), and in S0ix its NIC ignores the
+      // Wake-on-LAN packet (tested 2026-12-20: relay sent it, nothing woke). From hibernate the relay's packet wakes
+      // it (tested: woke 21 s after the packet, nobody touching it). Needs `powercfg /hibernate on` (admin, done once).
+      // If hibernate is off, fall back to turning the display off = Modern Standby (sleeps, but cannot be woken remotely).
+      setTimeout(async () => {
+        const r = await run('shutdown.exe', ['/h']);
+        if (!r.ok) { console.error('hibernate failed, falling back to standby:', clip(r.stderr || r.stdout || '', 200)); inputHelper().stdin.write('screenoff\n'); }
+      }, 1500);
+      return;
+    }
+    if (p === '/api/image' && req.method === 'GET') {
+      const f = url.searchParams.get('path') || '';
+      if (!imageAllowed(f)) return send(res, 404, { error: t('沒有這張圖，或不在專案資料夾裡', 'Image not found, or outside the project folders') });
+      const ext = path.extname(f).slice(1).toLowerCase().replace('jpg', 'jpeg');
+      res.writeHead(200, { 'Content-Type': 'image/' + ext, 'Cache-Control': 'private, max-age=86400' });
+      return fs.createReadStream(path.resolve(f)).pipe(res);
+    }
+    if (p === '/api/relay' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, setRelay(b.addr, b.name)); }
+    if (p === '/api/pins' && req.method === 'GET') return send(res, 200, readPins());
+    if (p === '/api/pins' && req.method === 'POST') {
+      const body = await readBody(req);
+      const cur = readPins();
+      // First device to connect seeds the list with the pins it already had; after that the PC's list wins.
+      if (body.seed) { if (!cur.set) writePins({ opencode: (body.opencode || []).map(String), claude: (body.claude || []).map(String) }); return send(res, 200, readPins()); }
+      const b = body.backend === 'claude' ? 'claude' : body.backend === 'opencode' ? 'opencode' : null;
+      if (!b || typeof body.id !== 'string') return send(res, 400, { error: t('參數錯誤', 'Bad request') });
+      cur[b] = cur[b].filter((x) => x !== body.id);
+      if (body.pinned) cur[b].unshift(body.id);
+      writePins(cur); return send(res, 200, readPins());
+    }
+    if (p === '/api/busy' && req.method === 'GET') return send(res, 200, await busyInfo());
+    if (p === '/api/clipboard' && req.method === 'GET') return send(res, 200, { text: await getClipboard() });
+    if (p === '/api/clipboard' && req.method === 'POST') {
+      const body = await readBody(req);
+      const t = String(body.text ?? '');
+      if (!t || t.length > 100000) return send(res, 400, { error: t('剪貼簿內容是空的或太長', 'Clipboard text is empty or too long') });
+      await setClipboard(t); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/files' && req.method === 'GET') return send(res, 200, { dir: SHARE_DIR, files: listShare() });
+    if (p === '/api/files' && req.method === 'POST') {
+      fs.mkdirSync(SHARE_DIR, { recursive: true });
+      const name = freeName(safeName(url.searchParams.get('name')));
+      const dest = path.join(SHARE_DIR, name), tmp = dest + '.part';
+      await new Promise((ok, bad) => { const w = fs.createWriteStream(tmp); req.pipe(w); w.on('finish', ok); w.on('error', bad); req.on('error', bad); req.on('aborted', () => bad(new Error(t('上傳中斷', 'Upload interrupted')))); })
+        .catch((e) => { fs.rmSync(tmp, { force: true }); throw e; });
+      fs.renameSync(tmp, dest);
+      return send(res, 200, { ok: true, name });
+    }
+    if (p.startsWith('/api/files/') && req.method === 'GET') {
+      const name = safeName(decodeURIComponent(p.slice('/api/files/'.length)));
+      const f = path.join(SHARE_DIR, name);
+      if (!fs.existsSync(f) || !fs.statSync(f).isFile()) return send(res, 404, { error: t('找不到檔案', 'File not found') });
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fs.statSync(f).size });
+      return fs.createReadStream(f).pipe(res);
+    }
+    if (p === '/api/lock' && req.method === 'POST') { await run('rundll32.exe', ['user32.dll,LockWorkStation']); return send(res, 200, { ok: true }); }
+
+    let m = p.match(/^\/api\/models\/([\w-]+)\/(start|stop|chat)$/);
+    if (m && req.method === 'POST') {
+      const model = CFG.models.find((x) => x.id === m[1]);
+      if (!model) return send(res, 404, { error: t('沒有這個模型', 'No such model') });
+      if (m[2] === 'start') return send(res, 200, await modelStart(model));
+      if (m[2] === 'stop') return send(res, 200, await modelStop(model));
+      return await modelChat(model, await readBody(req), res);
+    }
+
+    m = p.match(/^\/api\/agents\/(opencode|claude)(\/.*)?$/);
+    if (m) {
+      const b = BACKENDS[m[1]]; const rest = m[2] || '/';
+      let mm;
+      if (req.method !== 'GET') sessCache.delete(m[1]); // anything that changes a session makes the cached list stale
+      if (rest === '/sessions' && req.method === 'GET') return send(res, 200, await cachedSessions(m[1], b));
+      if (rest === '/sessions' && req.method === 'POST') return send(res, 200, await b.create(await readBody(req)));
+      if (rest === '/models' && req.method === 'GET') return send(res, 200, await b.models());
+      if (rest === '/pending' && req.method === 'GET') return send(res, 200, await b.pending(url.searchParams.get('session')));
+      if ((mm = rest.match(/^\/pending\/([\w-]+)$/)) && req.method === 'POST') return send(res, 200, await b.answer(mm[1], await readBody(req)));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)$/)) && req.method === 'DELETE') return send(res, 200, await b.remove(mm[1]));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/messages$/)) && req.method === 'GET') return send(res, 200, await b.messages(mm[1]));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/prompt$/)) && req.method === 'POST') return send(res, 200, await b.prompt(mm[1], await readBody(req)));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/title$/)) && req.method === 'POST') {
+        const t = String((await readBody(req)).title || '').trim().slice(0, 120);
+        if (!t) return send(res, 400, { error: t('名稱不能是空的', 'Name cannot be empty') });
+        return send(res, 200, await b.rename(mm[1], t));
+      }
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/interrupt$/)) && req.method === 'POST') return send(res, 200, await b.interrupt(mm[1]));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/model$/)) && req.method === 'POST') return send(res, 200, await b.setModel(mm[1], await readBody(req)));
+    }
+    send(res, 404, { error: 'not found' });
+  } catch (e) {
+    console.error(p, e);
+    if (!res.headersSent) send(res, 500, { error: String(e.message || e) });
+    else res.end();
+  }
+});
+
+server.listen(CFG.port, '0.0.0.0', () => {
+  const ts = Object.values(os.networkInterfaces()).flat().find((i) => i && i.family === 'IPv4' && i.address.startsWith('100.'));
+  console.log(`RemoteDeck server v${VERSION} listening on port ${CFG.port} (Tailscale ${tailscaleIp() || 'not connected'})`);
+});

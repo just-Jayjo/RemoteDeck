@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Based on Lucide "square-terminal" (ISC), redrawn on RemoteDeck's chamfered frame. Safe zone: 21..87. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- frame: chamfered top-left and bottom-right -->
+    <path android:pathData="M37,29 H79 V71 L71,79 H29 V37 Z"
+        android:fillColor="#FF0C1118" android:strokeColor="#FF2CE5F5" android:strokeWidth="3.2" android:strokeLineJoin="miter" />
+    <!-- corner ticks outside the frame -->
+    <path android:pathData="M25,40 V33 M75,83 H82 V76" android:strokeColor="#662CE5F5" android:strokeWidth="2" android:strokeLineCap="square" />
+    <!-- prompt chevron -->
+    <path android:pathData="M41,45 L50,54 L41,63" android:strokeColor="#FF2CE5F5" android:strokeWidth="4.2"
+        android:strokeLineCap="square" android:strokeLineJoin="miter" />
+    <!-- cursor -->
+    <path android:pathData="M55,61h14v4h-14z" android:fillColor="#FFFF3EA5" />
+</vector>

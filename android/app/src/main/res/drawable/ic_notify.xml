@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification icon: the app icon's terminal frame, chevron and cursor as a one-colour silhouette
+     (Android draws notification icons in a single colour). Same geometry as ic_fg, cropped to the frame. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="58" android:viewportHeight="58">
+    <group android:translateX="-25" android:translateY="-25">
+        <path android:pathData="M37,29 H79 V71 L71,79 H29 V37 Z" android:strokeColor="#FFFFFFFF" android:strokeWidth="4.5" android:strokeLineJoin="miter" />
+        <path android:pathData="M41,45 L50,54 L41,63" android:strokeColor="#FFFFFFFF" android:strokeWidth="5" android:strokeLineCap="square" android:strokeLineJoin="miter" />
+        <path android:pathData="M55,60h14v5h-14z" android:fillColor="#FFFFFFFF" />
+    </group>
+</vector>

@@ -1,0 +1,366 @@
+package app.remotedeck.ui
+
+import app.remotedeck.Lang
+import app.remotedeck.tr
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import app.remotedeck.AgentState
+import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.saveable.rememberSaveable
+import app.remotedeck.AppState
+import app.remotedeck.R
+import app.remotedeck.BuildConfig
+
+@Composable
+fun deckFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = Accent, unfocusedBorderColor = Line, cursorColor = Accent,
+    focusedLabelColor = Accent, unfocusedLabelColor = Muted, focusedContainerColor = Panel, unfocusedContainerColor = Panel,
+)
+
+@Composable
+fun SetupScreen(state: AppState) {
+    var host by remember { mutableStateOf(state.host.ifBlank { "100." }) }
+    var token by remember { mutableStateOf(state.token) }
+    var busy by remember { mutableStateOf(false) }
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(state.message) { state.message?.let { snackbar.showSnackbar(it); state.message = null } }
+
+    Scaffold(snackbarHost = { SnackbarHost(snackbar) }, containerColor = Ink) { p ->
+        Column(
+            Modifier.padding(p).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp).widthIn(max = 520.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Spacer(Modifier.height(32.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Glyph(R.drawable.ic_nav_home, tint = Accent, size = 28)
+                Spacer(Modifier.width(12.dp))
+                Text("REMOTEDECK", style = MaterialTheme.typography.headlineMedium, color = Text1, letterSpacing = 2.sp)
+            }
+            Text(tr("在電腦上裝好 RemoteDeck 伺服器後，會出現一個配對 QR code，用下面的按鈕掃描。", "Open RemoteDeck on your PC. It shows a pairing QR code: scan it with the button below."), color = Muted)
+            val ctx = LocalContext.current
+            PrimaryButton(tr("掃描配對", "Scan to pair"), enabled = !busy, modifier = Modifier.fillMaxWidth().height(52.dp), onClick = {
+                com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(ctx).startScan()
+                    .addOnSuccessListener { b -> b.rawValue?.let { busy = true; state.pairFromLink(it) { busy = false } } }
+                    .addOnFailureListener { state.message = tr("掃描器打不開，請改用下面手動輸入", "Couldn't open the scanner. Enter the details below instead.") }
+            })
+            Text(tr("或手動輸入", "Or enter manually"), color = Muted, style = MaterialTheme.typography.labelMedium)
+            OutlinedTextField(
+                value = host, onValueChange = { host = it.trim() }, singleLine = true, shape = ChamferM, colors = deckFieldColors(),
+                label = { Text(tr("電腦位址", "PC address")) }, placeholder = { Text("100.x.y.z") },
+                textStyle = Readout, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = token, onValueChange = { token = it.trim() }, singleLine = true, shape = ChamferM, colors = deckFieldColors(),
+                label = { Text(tr("連線碼", "Code")) }, visualTransformation = PasswordVisualTransformation(), textStyle = Readout, modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                if (busy) tr("連線中…", "Connecting…") else tr("連線", "Connect"), onClick = { busy = true; state.saveConnection(host, token) { busy = false } },
+                enabled = !busy && host.length > 4 && token.isNotBlank(), modifier = Modifier.fillMaxWidth().height(52.dp),
+            )
+            Text(tr("手機和電腦都要開著 Tailscale，並登入同一個帳號。", "Both the phone and the PC need Tailscale on, signed in to the same account."), color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Main menu: what needs you, recent chats, quick actions, PC health. Tablet: two columns. */
+@Composable
+fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
+    val s = state.status
+    val ctx = LocalContext.current
+    var askSleep by remember { mutableStateOf(false) }
+    if (askSleep) AlertDialog(
+        onDismissRequest = { askSleep = false }, containerColor = PanelHi, shape = ChamferL,
+        title = { Text(tr("讓電腦休眠？", "Hibernate the PC?")) },
+        // Relay is checked right here (not in the background): this is the moment it matters.
+        text = {
+            LaunchedEffect(Unit) { state.checkRelay(force = true) }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (state.relay != null) tr("休眠後用「喚醒電腦」叫醒（約 30 秒～1 分鐘），在外面也可以（透過家裡的中繼手機）。打開的程式都會保留。", "Wake it later with Wake PC (30 s to 1 min), even away from home through your relay phone. Open programs are kept.") else tr("休眠後用「喚醒電腦」叫醒，但手機必須在家裡 Wi-Fi。在外面要喚醒，先把一支舊手機設成家中喚醒中繼。", "Wake it later with Wake PC, but only from home Wi-Fi. To wake it from anywhere, set up an old phone as a home wake relay."), color = Muted)
+                if (state.relay != null && state.relayOnline == false) Text(tr("家裡的中繼手機現在連不到：休眠後在外面會叫不醒電腦。", "The home relay phone can't be reached: you won't be able to wake the PC from outside."), color = Danger, fontWeight = FontWeight.Bold)
+                else if (state.relay != null && !state.relayReady) Text(tr("中繼手機還沒拿到喚醒資訊，休眠後可能叫不醒。", "The relay phone doesn't have the wake info yet, so waking may fail."), color = Warn)
+            }
+        },
+        confirmButton = { PrimaryButton(tr("休眠", "Hibernate"), onClick = { askSleep = false; state.sleep() }, colors = listOf(Blue, Violet)) },
+        dismissButton = { TextButton(onClick = { askSleep = false }) { Text(tr("取消", "Cancel"), color = Muted) } },
+    )
+    // Load chat lists once so "recent" has something to show (cheap: one request per backend).
+    LaunchedEffect(state.online) {
+        if (state.online) state.agents.values.forEach { if (it.sessions.isEmpty()) state.refreshSessions(it) }
+    }
+
+    val header: @Composable () -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(tr("REMOTEDECK // 主選單", "REMOTEDECK // HOME"), style = MaterialTheme.typography.labelSmall, color = Accent.copy(alpha = 0.8f), letterSpacing = 1.5.sp)
+                GradientTitle(s?.host ?: tr("電腦", "PC"))
+            }
+            LinkToggle(state)
+        }
+    }
+    val wake: @Composable () -> Unit = {
+        if (!state.online && !state.paused) Panel(highlight = true) {
+            Text(tr("連不上電腦", "Can't reach the PC"), fontWeight = FontWeight.SemiBold, color = Signal)
+            Text(tr("可能在休眠、伺服器還沒啟動，或手機 Tailscale 沒連線。電腦重新開機後約一分鐘會自動連回。", "It may be asleep, RemoteDeck may not be running yet, or Tailscale is off on this phone. After a restart it reconnects in about a minute."), color = Muted, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                when {
+                    state.wol == null -> tr("電腦醒著時先連線一次，App 才會記住喚醒資訊。", "Connect once while the PC is awake so the app learns how to wake it.")
+                    state.relay != null -> tr("按「喚醒電腦」會透過家裡的中繼手機叫醒電腦，在外面也可以。電腦要插網路線。", "Wake PC goes through your home relay phone, so it works from anywhere. The PC needs a network cable.")
+                    else -> tr("按「喚醒電腦」時手機要連家裡 Wi-Fi，電腦要插網路線。", "Wake PC needs this phone on home Wi-Fi and the PC on a network cable.")
+                },
+                color = Muted, style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+    val pending: @Composable () -> Unit = {
+        val waiting = state.agents.values.filter { (state.pendingCount[it.backend] ?: 0) > 0 }
+        if (waiting.isNotEmpty()) Panel(highlight = true) {
+            SectionTitle(tr("等你回覆", "Waiting for you"), color = Signal)
+            waiting.forEach { ag ->
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Glyph(agentIcon(ag.backend), tint = agentColor(ag.backend), size = 22)
+                    Spacer(Modifier.width(12.dp))
+                    Text(tr("${agentName(ag.backend)} 有 ${state.pendingCount[ag.backend]} 個問題", "${agentName(ag.backend)} has ${state.pendingCount[ag.backend]} question(s)"), color = Text1, modifier = Modifier.weight(1f))
+                    GhostButton(tr("前往", "Go"), onClick = { onAgent(ag.backend) }, color = Signal)
+                }
+            }
+        }
+    }
+    val actions: @Composable () -> Unit = {
+        Panel(accent = Magenta) {
+            SectionTitle(tr("電源", "Power"), color = Magenta, index = "01")
+            // User's list: wake (WoL via the home relay) and hibernate. 點亮螢幕 removed once remote wake worked (user asked).
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ActionTile(tr("喚醒電腦", "Wake PC"), R.drawable.ic_power, Accent, Modifier.weight(1f), enabled = state.wol != null || state.relay != null, lit = !state.online && (state.wol != null || state.relay != null)) { state.wakeOnLan() }
+                ActionTile(tr("休眠", "Hibernate"), R.drawable.ic_moon, Violet, Modifier.weight(1f), state.online) { askSleep = true }
+            }
+            RelayStatus(state)
+        }
+    }
+    val hardware: @Composable () -> Unit = {
+        if (s != null) Panel(accent = Accent) {
+            SectionTitle(tr("硬體", "Hardware"), color = Accent, index = "02")
+            Meter("CPU", Accent, s.cpu / 100f, "${s.cpu}%")
+            Meter(tr("記憶體", "Memory"), Violet, s.ramUsedMB.toFloat() / s.ramTotalMB.coerceAtLeast(1), "%.1f / %.0f GB".format(s.ramUsedMB / 1024f, s.ramTotalMB / 1024f))
+            s.gpu?.let { g ->
+                Meter("GPU", Blue, g.util / 100f, "${g.util}%  ${g.tempC}°C")
+                Meter(tr("顯示記憶體", "GPU memory"), Coral, g.memUsedMB.toFloat() / g.memTotalMB.coerceAtLeast(1), "%.1f / %.0f GB".format(g.memUsedMB / 1024f, g.memTotalMB / 1024f))
+            }
+        }
+    }
+    val models: @Composable () -> Unit = {
+        if (s != null && s.models.isNotEmpty()) Panel(accent = Blue) {
+            SectionTitle(tr("本機模型", "Local models"), color = Blue, index = "05")
+            s.models.forEach { m ->
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    StatusDot(m.running)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(m.name, color = Text1)
+                        Text(if (m.running) tr("執行中 · :${m.port}", "Running · :${m.port}") else tr("已關閉", "Off"), color = Muted, style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (m.running) GhostButton(tr("關閉", "Off"), onClick = { state.stopModel(m.id) }, color = Danger)
+                    else PrimaryButton(tr("啟動", "Start"), onClick = { state.startModel(m.id) }, colors = listOf(Lime, Accent))
+                }
+            }
+            Text(tr("一次只開一個本機模型比較不會記憶體不夠。開了之後，在 OpenCode 選這個模型就會用它。", "Run one local model at a time to save memory. Once it is running, pick it in OpenCode."), color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    // Recent chats from both AI tools: one tap jumps into the conversation. Fills the tablet's right column too.
+    val recent: @Composable () -> Unit = {
+        val shown = state.agents.values.filter { state.toolShown(it.backend) }
+        LaunchedEffect(shown.size) { shown.filter { it.sessions.isEmpty() }.forEach { state.refreshSessions(it) } }
+        val list = shown.flatMap { ag -> ag.sessions.map { ag to it } }.sortedByDescending { it.second.updated }.take(5)
+        if (list.isNotEmpty()) Panel(accent = Violet) {
+            SectionTitle(tr("最近的對話", "Recent chats"), color = Violet, index = "03")
+            list.forEach { (ag, se) ->
+                Row(
+                    Modifier.fillMaxWidth().clip(BtnShape).clickable { state.openSession(ag, se.id); onAgent(ag.backend) }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Glyph(if (ag.backend == "claude") R.drawable.ic_nav_claude else R.drawable.ic_nav_opencode, tint = if (ag.backend == "claude") Coral else Violet, size = 18)
+                    Spacer(Modifier.width(10.dp))
+                    Text(se.title, color = Text1, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (se.busy) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = Accent)
+                    else if (se.updated > 0) Text(recentFmt.format(java.util.Date(se.updated)), color = Muted, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+    val footer: @Composable () -> Unit = {
+        Panel(accent = Warn) {
+            SectionTitle(tr("設定", "Settings"), color = Warn, index = "04")
+            SettingRow(
+                tr("這台當家中喚醒中繼", "Use this phone as home wake relay"),
+                tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插著充電，外面就能喚醒電腦", "Leave an old phone at home on Wi-Fi with Tailscale on and charging, and you can wake the PC from anywhere"),
+                if (state.relayMode) Accent else Muted, action = if (state.relayMode) tr("已開啟", "On") else tr("關閉", "Off"),
+            ) { state.toggleRelayMode(!state.relayMode) }
+            Text(
+                state.relay?.let { tr("目前的中繼：${it.name.ifBlank { it.addr.substringBefore(':') }}", "Current relay: ${it.name.ifBlank { it.addr.substringBefore(':') }}") } ?: tr("還沒有中繼手機", "No relay phone yet"),
+                color = Muted, style = MaterialTheme.typography.labelSmall,
+            )
+            val ctx = LocalContext.current
+            SettingRow(tr("語言", "Language"), if (Lang.zh) "繁體中文" else "English", Accent, action = if (Lang.zh) "繁體中文" else "English") { Lang.set(ctx, !Lang.zh) }
+            // Which AI tools get a tab. A tool the PC does not have is always hidden.
+            listOf("opencode" to "OpenCode", "claude" to "Claude").filter { s?.backends?.get(it.first) != false }.forEach { (b, name) ->
+                val on = b !in state.hidden
+                SettingRow(tr("顯示 $name", "Show $name"), "", if (on) Accent else Muted, action = if (on) tr("顯示", "Shown") else tr("隱藏", "Hidden")) { state.setShown(b, !on) }
+            }
+            SettingRow(tr("連線的電腦", "Connected PC"), s?.host ?: tr("已儲存", "Saved"), Violet, action = tr("更換", "Change")) { state.forget() }
+            Text("RemoteDeck v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium, color = Text1)
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (maxWidth >= 720.dp) {
+            Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                header()
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxSize()) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); hardware(); models() }
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) { recent(); footer() }
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                header(); wake(); pending(); actions(); recent(); hardware(); models(); footer()
+            }
+        }
+    }
+}
+
+private val homeTime = java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.TAIWAN)
+fun agentIcon(backend: String) = if (backend == "claude") R.drawable.ic_nav_claude else R.drawable.ic_nav_opencode
+/**
+ * Home wake relay at a glance: is there an old phone at home that can wake the PC from outside?
+ * Checked straight from this phone over Tailscale once a minute, so it stays true while the PC sleeps.
+ */
+@Composable
+private fun RelayStatus(state: AppState) {
+    val r = state.relay
+    LaunchedEffect(r?.addr) { state.checkRelay(force = true) }
+    val (dot, title, detail) = when {
+        r == null -> Triple(Muted, tr("沒有中繼手機", "No relay phone"), tr("在外面無法喚醒電腦。把舊手機設成「家中喚醒中繼」就可以。", "You can't wake the PC from outside. Set up an old phone as a home wake relay."))
+        state.relayOnline == null -> Triple(Muted, tr("中繼確認中…", "Checking relay…"), r.name.ifBlank { tr("家裡的中繼手機", "Home relay phone") })
+        state.relayOnline == true && state.relayReady -> Triple(Lime, tr("中繼在線", "Relay online"), r.name.ifBlank { tr("家裡的中繼手機", "Home relay phone") }.let { n -> tr("$n，在外面也能喚醒電腦", "$n can wake the PC from anywhere") })
+        state.relayOnline == true -> Triple(Warn, tr("中繼在線，但還不能喚醒", "Relay online, but it can't wake the PC yet"), tr("電腦醒著時，中繼會自動取得喚醒資訊（最多 10 分鐘）", "The relay picks up the wake info while the PC is awake (within 10 minutes)"))
+        else -> Triple(Danger, tr("中繼離線", "Relay offline"), r.name.ifBlank { tr("家裡的中繼手機", "Home relay phone") }.let { n -> tr("${n}沒回應：確認它開著、連家裡 Wi-Fi、Tailscale 已連線", "$n is not answering: check it is on, on home Wi-Fi, with Tailscale connected") })
+    }
+    val ago = if (state.relayChecked > 0) ((System.currentTimeMillis() - state.relayChecked) / 60_000).let { if (it < 1) tr("剛剛確認", "Just checked") else tr("$it 分鐘前確認", "Checked $it min ago") } else ""
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        // Not tappable: users read a tap that briefly showed 離線 as "it disconnected the relay". Checks run by themselves.
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+    ) {
+        Box(Modifier.size(10.dp).background(dot, DotShape))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = if (dot == Muted) Text1 else dot, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+            Text(detail, color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+        if (ago.isNotEmpty()) Text(ago, color = Muted, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+fun agentName(backend: String) = if (backend == "claude") "Claude" else "OpenCode"
+
+/** One button: shows the link state and toggles pause. Pausing keeps the address and code (no logout). */
+@Composable
+private fun LinkToggle(state: AppState) {
+    val (c, text) = when {
+        state.autoPaused -> Warn to tr("閒置暫停", "Idle pause")
+        state.paused -> Warn to tr("已暫停", "Paused")
+        state.online -> Accent to tr("連線中", "Online")
+        else -> Danger to tr("離線", "Offline")
+    }
+    Row(
+        Modifier.padding(5.dp).doubleFrame(c, gap = 5.dp).neonGlow(c, BtnShape, radius = 10.dp, alpha = 0.6f).clip(BtnShape)
+            .background(Brush.horizontalGradient(listOf(c.copy(alpha = 0.14f), gradPartner(c).copy(alpha = 0.05f))), BtnShape).border(1.5.dp, hGrad(c), BtnShape)
+            .clickable { state.pauseConnection(!state.paused) }.padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (state.paused) Glyph(R.drawable.ic_pause, tint = c, size = 14)
+        else Box(Modifier.size(8.dp).background(c, DotShape))
+        Spacer(Modifier.width(8.dp))
+        Text(text, style = MaterialTheme.typography.labelMedium.copy(shadow = neonShadow(c, 10f)), color = c)
+    }
+}
+
+@Composable
+private fun SettingRow(label: String, value: String, color: Color, action: String? = null, onClick: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = Text1)
+            if (action != null) Text(value, color = Muted, style = MaterialTheme.typography.labelSmall)
+        }
+        Text(
+            action ?: value, color = color, style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.clip(BtnShape).border(1.dp, hGrad(color, 0.85f), BtnShape)
+                .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+// lit = drawn in color; enabled = tappable. 喚醒電腦 stays tappable but dim while the PC is awake (tap explains why).
+private fun ActionTile(label: String, icon: Int, color: Color, modifier: Modifier, enabled: Boolean, lit: Boolean = enabled, onClick: () -> Unit) {
+    Column(
+        modifier.heightIn(min = 76.dp).then(if (lit) Modifier.neonGlow(color) else Modifier).clip(ChamferM)
+            .then(if (lit) Modifier.background(Brush.horizontalGradient(listOf(color.copy(alpha = 0.14f), gradPartner(color).copy(alpha = 0.05f))), ChamferM) else Modifier.background(Panel, ChamferM))
+            .then(if (lit) Modifier.border(1.5.dp, hGrad(color), ChamferM) else Modifier.border(1.5.dp, Line, ChamferM))
+            .clickable(enabled = enabled, onClick = onClick).padding(vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Glyph(icon, tint = if (lit) color else Muted, size = 22)
+        Text(label, color = if (lit) Text1 else Muted, maxLines = 1,
+            style = MaterialTheme.typography.bodySmall.copy(shadow = if (lit) neonShadow(color, 12f) else null))
+    }
+}
+
+@Composable
+fun StatusDot(on: Boolean) {
+    Box(Modifier.size(8.dp).background(if (on) Accent else Danger, DotShape))
+}
+
+@Composable
+private fun Meter(label: String, color: Color, frac: Float, value: String) {
+    val f = frac.coerceIn(0f, 1f)
+    val c: Color = when { f > 0.9f -> Rose; f > 0.75f -> Warn; else -> color }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(label, Modifier.weight(1f), color = Text1, style = MaterialTheme.typography.bodyMedium)
+            Text(value, style = Readout, color = if (f > 0.75f) c else Text1)
+        }
+        // Segmented bar: 24 cells, reads like an instrument rather than a progress spinner.
+        Row(Modifier.fillMaxWidth().height(6.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            val cells = 24
+            val lit = (f * cells).let { if (it > 0f && it < 1f) 1 else it.toInt() }
+            repeat(cells) { i -> Box(Modifier.weight(1f).fillMaxHeight().background(if (i < lit) c else Line)) }
+        }
+    }
+}
+
+/** Opens Moonlight (watch and control the PC at 60 fps); sends to the Play Store if it isn't installed. */
+fun openMoonlight(ctx: android.content.Context) {
+    val i = ctx.packageManager.getLaunchIntentForPackage("com.limelight")
+        ?: android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://play.google.com/store/apps/details?id=com.limelight"))
+    ctx.startActivity(i)
+}
+
+private val recentFmt = java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.US)

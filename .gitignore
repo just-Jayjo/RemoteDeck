@@ -1,0 +1,25 @@
+# Secrets: never commit
+server/config.json
+server/relay.json
+server/pins.json
+server/uploads/
+android/keystore*.properties
+android/local.properties
+*.jks
+*.keystore
+.env
+*.env
+
+# Logs, dependencies, build output
+server/server.log*
+server/node_modules/
+server/input/*.exe
+desktop/*.exe
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/.kotlin/
+*.apk
+*.aab
