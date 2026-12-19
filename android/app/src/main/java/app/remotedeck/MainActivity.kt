@@ -89,12 +89,15 @@ class MainActivity : ComponentActivity() {
 
 /** Color of the bar's left-to-right sweep (blue → purple → orange) at position 0..1. Lit parts use the same sweep. */
 
-private enum class Tab(val label: String, val icon: Int, val color: Color, val en: String? = null) {
+private enum class Tab(val label: String, val icon: Int, val color: Color, val en: String? = null, val backend: String? = null) {
     // Three tabs since v0.7.0: blue → purple → orange, left to right, so the bar reads as one smooth sweep (user's pick).
     // 傳輸 (clipboard + files) is last since v0.10.2 (user: indigo was too close to its neighbours); amber continues
     // the sweep: blue → purple → orange → amber.
     HOME("主選單", R.drawable.ic_nav_home, Blue, "Home"),
-    OPENCODE("OpenCode", R.drawable.ic_nav_opencode, Violet), CLAUDE("Claude", R.drawable.ic_nav_claude, Coral),
+    // Codex (magenta) sits between OpenCode and Claude so the sweep stays blue → violet → magenta → coral → amber.
+    OPENCODE("OpenCode", R.drawable.ic_nav_opencode, Violet, backend = "opencode"),
+    CODEX("Codex", R.drawable.ic_nav_codex, Magenta, backend = "codex"),
+    CLAUDE("Claude", R.drawable.ic_nav_claude, Coral, backend = "claude"),
     TRANSFER("傳輸", R.drawable.ic_nav_transfer, Amber, "Transfer")
 }
 
@@ -104,19 +107,20 @@ private fun MainScaffold(state: AppState) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(tab) { state.setStatusVisible(tab == Tab.HOME) }
     // Hide the tab of an AI tool the PC does not have (other people's PCs may have only one, or none).
-    val tabs = Tab.entries.filter { t -> when (t) { Tab.OPENCODE -> state.toolShown("opencode"); Tab.CLAUDE -> state.toolShown("claude"); else -> true } }
+    val tabs = Tab.entries.filter { t -> t.backend == null || state.toolShown(t.backend) }
+    val tabOf: (String) -> Tab = { b -> Tab.entries.firstOrNull { it.backend == b } ?: Tab.OPENCODE }
     LaunchedEffect(tabs) { if (tab !in tabs) tab = Tab.HOME }
     LaunchedEffect(state.openRequest) {
         val (b, sid) = state.openRequest ?: return@LaunchedEffect
         state.openRequest = null
-        tab = if (b == "claude") Tab.CLAUDE else Tab.OPENCODE
+        tab = tabOf(b)
         state.agents[b]?.let { if (sid.isNotBlank()) state.openSession(it, sid) }
     }
     LaunchedEffect(state.message) {
         state.message?.let { snackbar.showSnackbar(it); state.message = null }
     }
     // Back from a chat returns to the session list before leaving the app.
-    val agentForTab = when (tab) { Tab.OPENCODE -> state.agents["opencode"]; Tab.CLAUDE -> state.agents["claude"]; else -> null }
+    val agentForTab = tab.backend?.let { state.agents[it] }
     BackHandler(enabled = agentForTab?.currentId != null) { agentForTab?.let { state.openSession(it, null) } }
 
     BoxWithConstraints(Modifier.fillMaxSize().deckBackdrop(top = tab.color)) {
@@ -126,16 +130,15 @@ private fun MainScaffold(state: AppState) {
             Column(m) {
             Box(Modifier.weight(1f)) {
                 when (tab) {
-                    Tab.HOME -> HomeScreen(state, onAgent = { b -> tab = if (b == "claude") Tab.CLAUDE else Tab.OPENCODE })
+                    Tab.HOME -> HomeScreen(state, onAgent = { b -> tab = tabOf(b) })
                     Tab.TRANSFER -> TransferScreen(state, wide)
-                    Tab.OPENCODE -> AgentScreen(state, state.agents.getValue("opencode"), "OpenCode", wide)
-                    Tab.CLAUDE -> AgentScreen(state, state.agents.getValue("claude"), "Claude", wide)
+                    else -> AgentScreen(state, state.agents.getValue(tab.backend!!), tab.label, wide)
                 }
             }
         }
             }
         val badge: (Tab) -> Int = { t ->
-            when (t) { Tab.OPENCODE -> state.pendingCount["opencode"] ?: 0; Tab.CLAUDE -> state.pendingCount["claude"] ?: 0; else -> 0 }
+            t.backend?.let { state.pendingCount[it] } ?: 0
         }
         val snack: @Composable () -> Unit = {
             SnackbarHost(snackbar) { d -> Snackbar(d, shape = ChamferM, containerColor = PanelHi, contentColor = Text1, actionColor = Accent) }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Codex tab: a generic hexagon with a prompt chevron (own drawing, not a brand logo). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5z" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M8.6 9.4l2.6 2.6-2.6 2.6M12.6 15h3" />
+</vector>

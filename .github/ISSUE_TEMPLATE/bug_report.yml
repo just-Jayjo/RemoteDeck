@@ -1,0 +1,33 @@
+name: Bug report / 回報問題
+description: Something does not work as expected. 有東西壞了或跟預期不同。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Do not paste your connection code, Tailscale address or config.json. 請勿貼出連線碼、Tailscale 位址或 config.json。"
+  - type: input
+    id: version
+    attributes:
+      label: RemoteDeck version / 版本
+      placeholder: "1.0.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where / 發生在哪裡
+      options: [Phone app / 手機, Tablet app / 平板, PC program / 電腦程式, Not sure / 不確定]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / 發生了什麼
+      description: Steps to reproduce, what you expected, what you got. 操作步驟、預期結果、實際結果。
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Devices / 裝置
+      placeholder: "Android 15, Windows 11, AI tools: OpenCode + Claude Code"

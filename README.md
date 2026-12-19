@@ -4,7 +4,7 @@
 
 Control your Windows PC and its AI coding tools from your Android phone or tablet, from anywhere.
 
-- **Chat with your AI tools**: continue OpenCode and Claude Code conversations running on your PC, answer their questions, approve tool use, switch models, rename and pin chats. Pins are shared between all your devices.
+- **Chat with your AI tools**: continue OpenCode, Claude Code and Codex conversations running on your PC, answer their questions, approve tool use, switch models, rename and pin chats. Pins are shared between all your devices.
 - **Get notified**: leave the app while the AI works and get a notification when it replies or asks you something.
 - **Power**: hibernate the PC and wake it again (Wake-on-LAN), even away from home through an old phone left at home as a relay.
 - **Transfer**: clipboard both ways, send files to the PC, download files from it.
@@ -24,7 +24,7 @@ The phone reaches the PC only through [Tailscale](https://tailscale.com) (a free
 
 RemoteDeck shows a pairing QR code and then keeps running in the tray. It starts with Windows (you can turn that off in its window).
 
-The AI tabs need the tools themselves on the PC: [OpenCode](https://opencode.ai) and/or [Claude Code](https://claude.com/claude-code) (signed in). Tools that are not installed are simply hidden in the app.
+The AI tabs need the tools themselves on the PC: [OpenCode](https://opencode.ai) and/or [Claude Code](https://claude.com/claude-code) and/or [Codex](https://openai.com/codex) (signed in). In the RemoteDeck window, tick which of them the phone should show; tools that are not installed are greyed out.
 
 ### Phone / tablet (Android 8+)
 

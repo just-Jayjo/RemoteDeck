@@ -4,7 +4,7 @@
 
 用 Android 手機或平板，在任何地方遙控你的 Windows 電腦和電腦上的 AI 寫程式工具。
 
-- **和 AI 工具對話**：接著電腦上的 OpenCode、Claude Code 對話繼續聊，回答它們的問題、允許工具操作、換模型、重新命名、釘選對話。釘選會在你所有裝置之間同步。
+- **和 AI 工具對話**：接著電腦上的 OpenCode、Claude Code、Codex 對話繼續聊，回答它們的問題、允許工具操作、換模型、重新命名、釘選對話。釘選會在你所有裝置之間同步。
 - **完成通知**：AI 在跑的時候離開 App，回覆好了或有問題要問你時會通知你。
 - **電源**：讓電腦休眠、再把它叫醒（Wake-on-LAN）。在外面也能叫醒，只要家裡留一支舊手機當中繼。
 - **傳輸**：剪貼簿雙向互傳、傳檔案到電腦、從電腦下載檔案。
@@ -24,7 +24,7 @@
 
 RemoteDeck 會顯示配對用的 QR code，之後在右下角工作列繼續執行，開機會自動啟動（可以在視窗裡關掉）。
 
-AI 分頁需要電腦上本來就有那些工具：[OpenCode](https://opencode.ai) 和／或 [Claude Code](https://claude.com/claude-code)（要先登入）。沒裝的工具在 App 裡會自動隱藏。
+AI 分頁需要電腦上本來就有那些工具：[OpenCode](https://opencode.ai) 和／或 [Claude Code](https://claude.com/claude-code)、[Codex](https://openai.com/codex)（要先登入）。在 RemoteDeck 視窗裡勾選手機要顯示哪些；沒裝的會變灰色不能勾。
 
 ### 手機／平板（Android 8 以上）
 

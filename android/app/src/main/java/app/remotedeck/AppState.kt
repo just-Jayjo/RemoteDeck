@@ -77,9 +77,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var wol by mutableStateOf(prefs.getString("wolMac", null)?.let { Wol(it, prefs.getString("wolBc", "") ?: "", prefs.getString("wolIp", "") ?: "") })
     var online by mutableStateOf(false)
     var message by mutableStateOf<String?>(null) // one-shot toast-like notice
-    val agents = mapOf("opencode" to AgentState("opencode"), "claude" to AgentState("claude"))
+    val agents = mapOf("opencode" to AgentState("opencode"), "claude" to AgentState("claude"), "codex" to AgentState("codex"))
     /** Pending-question counts per backend, for the badge on the nav item. */
-    val pendingCount = mutableStateMapOf("opencode" to 0, "claude" to 0)
+    val pendingCount = mutableStateMapOf("opencode" to 0, "claude" to 0, "codex" to 0)
 
 
     private var events: EventSource? = null

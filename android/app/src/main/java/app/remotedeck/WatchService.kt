@@ -66,14 +66,14 @@ class WatchService : Service() {
                 events = api.events(onEvent = { ev ->
                     when (ev.optString("type")) {
                         "done" -> {
-                            val who = if (ev.optString("backend") == "claude") "Claude" else "OpenCode"
+                            val who = app.remotedeck.ui.agentName(ev.optString("backend"))
                             val err = ev.optString("error")
                             notifyUser(ev.optString("sessionId").hashCode(), if (err.isNotBlank()) tr("$who 出錯了", "$who hit an error") else tr("$who 回覆好了", "$who has replied"),
                                 ev.optString("title").ifBlank { if (err.isNotBlank()) err else tr("點這裡看回覆", "Tap to see the reply") }, ev.optString("backend"), ev.optString("sessionId"))
                             scope.launch { delay(2000); if (runCatching { api.busy().first }.getOrDefault(1) == 0) closed.complete(Unit).also { stopAi() } }
                         }
                         "pending" -> if (ev.optBoolean("added")) {
-                            val who = if (ev.optString("backend") == "claude") "Claude" else "OpenCode"
+                            val who = app.remotedeck.ui.agentName(ev.optString("backend"))
                             notifyUser(ev.optString("sessionId").hashCode() + 1, tr("$who 在等你回答", "$who is waiting for your answer"), tr("點這裡回覆", "Tap to answer"), ev.optString("backend"), ev.optString("sessionId"))
                         }
                     }

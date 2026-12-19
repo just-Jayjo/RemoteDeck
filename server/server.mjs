@@ -79,6 +79,8 @@ function loadConfig() {
     projects: [os.homedir()],
     // Optional local AI models shown on the main menu: { id, name, port, start: "path to a .bat that starts it" }.
     models: [],
+    // AI tools offered on the phone (only if installed). Switched in the RemoteDeck window.
+    tools: { opencode: true, claude: true, codex: true },
     // Tailscale CGNAT range + IPv6 range + loopback. LAN addresses are refused on purpose.
     allowLan: false,
   };
@@ -350,7 +352,7 @@ async function status() {
     gpu: await gpuInfo(),
     models,
     opencode: { running: await portOpen(CFG.opencodePort) },
-    backends: HAS,
+    backends: enabledTools(),
     projects: CFG.projects,
     wol: wolInfo(),
     relay,
@@ -409,10 +411,12 @@ const CLAUDE_EXE = (() => {
   return found.find((p) => p && fs.existsSync(p)) || null;
 })();
 const CLAUDE_OPTS = CLAUDE_EXE ? { pathToClaudeCodeExecutable: CLAUDE_EXE } : {};
-const HAS = {
+const INSTALLED = {
   opencode: !!OPENCODE_EXE || spawnSync('where', ['opencode'], { windowsHide: true }).status === 0,
   claude: CLAUDE_EXE !== null && fs.existsSync(path.join(os.homedir(), '.claude')),
 };
+// Which tools the phone gets a tab for: installed on this PC and switched on in RemoteDeck.exe (config.json "tools").
+function enabledTools() { return Object.fromEntries(Object.keys(INSTALLED).map((k) => [k, !!INSTALLED[k] && CFG.tools?.[k] !== false])); }
 async function ocEnsure() {
   if (await portOpen(CFG.opencodePort)) { ocEvents(); return; }
   oc.proc = spawn(OPENCODE_EXE || 'opencode', ['serve', '--port', String(CFG.opencodePort), '--hostname', '127.0.0.1'], {
@@ -844,7 +848,227 @@ const claude = {
     return { ok: true };
   },
 };
-const BACKENDS = { opencode, claude };
+// ---------- Codex backend ----------
+// Talks to `codex app-server` (the same JSON-RPC interface the Codex desktop app uses) over stdin/stdout, one JSON
+// message per line. Protocol types: `codex app-server generate-ts --out <dir>`.
+const CODEX_EXE = (() => {
+  const found = [];
+  const w = spawnSync('where', ['codex.exe'], { windowsHide: true });
+  if (w.status === 0) found.push(...w.stdout.toString().split(/\r?\n/).map((x) => x.trim()));
+  found.push(path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.exe'));
+  // Codex desktop app (Microsoft Store package) ships the same codex.exe.
+  const app = spawnSync('powershell', ['-NoProfile', '-Command', '(Get-AppxPackage OpenAI.Codex).InstallLocation'], { windowsHide: true });
+  const loc = app.status === 0 ? app.stdout.toString().trim() : '';
+  if (loc) found.push(path.join(loc, 'app', 'resources', 'codex.exe'));
+  return found.find((p) => p && fs.existsSync(p)) || null;
+})();
+const cx = {
+  proc: null, ready: null, nextId: 1, waiting: new Map(),
+  pending: new Map(),   // pending id -> { item, rpcId, method }
+  turnOf: new Map(),    // threadId -> running turn id
+  busy: new Set(), loaded: new Set(), modelOf: new Map(),
+};
+function cxSend(msg) { cx.proc.stdin.write(JSON.stringify(msg) + '\n'); }
+function cxStart() {
+  if (cx.ready) return cx.ready;
+  if (!CODEX_EXE) return Promise.reject(new Error(t('這台電腦沒有裝 Codex', 'Codex is not installed on this PC')));
+  cx.proc = spawn(CODEX_EXE, ['app-server'], { cwd: ROOT, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = '';
+  cx.proc.stdout.on('data', (d) => {
+    buf += d.toString('utf8');
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      try { cxOnMessage(m); } catch (e) { console.error('codex:', e.message); }
+    }
+  });
+  cx.proc.stderr.on('data', () => {});
+  cx.proc.on('exit', () => {
+    cx.proc = null; cx.ready = null; cx.loaded.clear(); cx.busy.clear(); cx.turnOf.clear();
+    for (const w of cx.waiting.values()) w.reject(new Error('Codex stopped'));
+    cx.waiting.clear();
+    for (const [id, p] of cx.pending) { cx.pending.delete(id); emit({ type: 'pending', backend: 'codex', sessionId: p.item.sessionId }); }
+  });
+  cx.ready = cxCall('initialize', { clientInfo: { name: 'remotedeck', title: 'RemoteDeck', version: VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } })
+    .then(() => cxSend({ method: 'initialized' }))
+    .catch((e) => { cx.ready = null; throw e; });
+  return cx.ready;
+}
+function cxCall(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = cx.nextId++;
+    const timer = setTimeout(() => { cx.waiting.delete(id); reject(new Error(`Codex ${method} timed out`)); }, 60000);
+    cx.waiting.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+    cxSend({ id, method, params });
+  });
+}
+async function cxApi(method, params) { await cxStart(); return cxCall(method, params); }
+function cxOnMessage(m) {
+  if (m.id !== undefined && !m.method) { // reply to one of our calls
+    const w = cx.waiting.get(m.id); if (!w) return;
+    cx.waiting.delete(m.id);
+    if (m.error) w.reject(new Error(m.error.message || 'Codex error')); else w.resolve(m.result);
+    return;
+  }
+  const p = m.params || {};
+  if (m.id !== undefined) return cxOnRequest(m.id, m.method, p);
+  const sid = p.threadId;
+  switch (m.method) {
+    case 'turn/started': cx.busy.add(sid); if (p.turn?.id) cx.turnOf.set(sid, p.turn.id); emit({ type: 'changed', backend: 'codex', sessionId: sid }); break;
+    case 'turn/completed':
+      cx.busy.delete(sid); cx.turnOf.delete(sid);
+      emit({ type: 'changed', backend: 'codex', sessionId: sid, error: p.turn?.error?.message });
+      emitDone('codex', sid, p.turn?.error?.message);
+      break;
+    case 'thread/status/changed':
+      if (p.status?.type === 'active') cx.busy.add(sid); else cx.busy.delete(sid);
+      emit({ type: 'changed', backend: 'codex', sessionId: sid }); break;
+    case 'item/completed': case 'thread/name/updated': case 'thread/started':
+      emit({ type: 'changed', backend: 'codex', sessionId: sid || p.thread?.id }); break;
+  }
+}
+// Codex asks before running a command, editing files, or when it has a question.
+function cxOnRequest(rpcId, method, p) {
+  const id = 'cxp_' + crypto.randomBytes(6).toString('hex');
+  const sessionId = p.threadId;
+  let item;
+  const opts = [{ id: 'accept', label: t('允許一次', 'Allow once') }, { id: 'acceptForSession', label: t('這次對話都允許', 'Allow for this chat') }, { id: 'decline', label: t('拒絕', 'Deny') }];
+  if (method === 'item/commandExecution/requestApproval') {
+    item = { kind: 'permission', title: t('Codex 要執行指令', 'Codex wants to run a command'), detail: clip([p.command, p.cwd && `(${p.cwd})`, p.reason].filter(Boolean).join('\n'), 1500), options: opts };
+  } else if (method === 'item/fileChange/requestApproval') {
+    item = { kind: 'permission', title: t('Codex 要修改檔案', 'Codex wants to edit files'), detail: clip([p.reason, p.grantRoot].filter(Boolean).join('\n'), 1500), options: opts };
+  } else if (method === 'item/tool/requestUserInput') {
+    item = {
+      kind: 'form', title: t('Codex 有問題要問你', 'Codex has a question'),
+      fields: (p.questions || []).map((q) => ({
+        key: q.id, title: q.question, description: q.header || '', type: 'single',
+        options: (q.options || []).map((o) => ({ value: o.label, label: o.label, description: o.description || '' })), custom: !!q.isOther || !q.options?.length,
+      })),
+    };
+  } else {
+    cxSend({ id: rpcId, error: { code: -32601, message: 'Not supported by RemoteDeck' } });
+    return;
+  }
+  cx.pending.set(id, { item: { id, backend: 'codex', sessionId, ...item }, rpcId, method });
+  emit({ type: 'pending', added: true, backend: 'codex', sessionId });
+}
+const cxTime = (v) => (v && v < 1e12 ? v * 1000 : v || 0);
+function cxText(content) { return (content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n'); }
+function cxMapMessages(thread) {
+  const out = [];
+  let cur = null;
+  const assistant = () => { if (!cur) { cur = { id: 'a' + out.length, role: 'assistant', parts: [], model: thread.model || '' }; out.push(cur); } return cur; };
+  for (const turn of thread.turns || []) for (const it of turn.items || []) {
+    switch (it.type) {
+      case 'userMessage': {
+        cur = null;
+        const parts = [];
+        const txt = cxText(it.content); if (txt) parts.push({ type: 'text', text: txt });
+        for (const c of it.content || []) {
+          if (c.type === 'localImage') parts.push({ type: 'image', src: c.path });
+          else if (c.type === 'image' && c.url) parts.push({ type: 'image', src: c.url });
+        }
+        out.push({ id: it.id, role: 'user', parts });
+        break;
+      }
+      case 'agentMessage': if (it.text) assistant().parts.push({ type: 'text', text: it.text }); break;
+      case 'plan': if (it.text) assistant().parts.push({ type: 'text', text: it.text }); break;
+      case 'reasoning': {
+        const r = [...(it.summary || []), ...(it.content || [])].join('\n');
+        if (r) assistant().parts.push({ type: 'reasoning', text: r });
+        break;
+      }
+      case 'commandExecution':
+        assistant().parts.push({ type: 'tool', tool: 'shell', input: it.command || '', status: String(it.status || ''), output: clip(it.aggregatedOutput || '', 3000) });
+        break;
+      case 'fileChange':
+        assistant().parts.push({ type: 'tool', tool: 'edit', input: (it.changes || []).map((c) => c.path).join('\n'), status: String(it.status || ''), output: clip((it.changes || []).map((c) => c.diff).join('\n'), 3000) });
+        break;
+      case 'mcpToolCall':
+        assistant().parts.push({ type: 'tool', tool: `${it.server}.${it.tool}`, input: clip(JSON.stringify(it.arguments ?? ''), 1500), status: String(it.status || ''), output: clip(JSON.stringify(it.result ?? it.error ?? ''), 3000) });
+        break;
+      case 'webSearch': assistant().parts.push({ type: 'tool', tool: 'web search', input: it.query || '', status: 'completed' }); break;
+      case 'imageView': assistant().parts.push({ type: 'image', src: it.path }); break;
+    }
+  }
+  return out;
+}
+async function cxEnsureLoaded(id) {
+  if (cx.loaded.has(id)) return;
+  await cxApi('thread/resume', { threadId: id, excludeTurns: true });
+  cx.loaded.add(id);
+}
+async function cxTurn(id, text, images) {
+  const saved = saveImages(images);
+  const input = [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...saved.map((x) => ({ type: 'localImage', path: x.file }))];
+  const model = cx.modelOf.get(id);
+  const r = await cxApi('turn/start', { threadId: id, input, ...(model ? { model } : {}) });
+  cx.busy.add(id); if (r?.turn?.id) cx.turnOf.set(id, r.turn.id);
+  emit({ type: 'changed', backend: 'codex', sessionId: id });
+}
+const codex = {
+  async sessions() {
+    const r = await cxApi('thread/list', { limit: 60 });
+    return (r.data || []).filter((th) => !th.ephemeral && !th.parentThreadId).map((th) => ({
+      id: th.id, title: th.name || th.preview?.split('\n')[0]?.slice(0, 80) || t('(未命名)', '(untitled)'),
+      updated: cxTime(th.updatedAt), cwd: th.cwd || '', model: cx.modelOf.get(th.id) || th.model || '', busy: cx.busy.has(th.id) || th.status?.type === 'active',
+    })).sort((a, b) => b.updated - a.updated);
+  },
+  async messages(id) {
+    const r = await cxApi('thread/read', { threadId: id, includeTurns: true });
+    return cxMapMessages(r.thread).slice(-300);
+  },
+  async create({ cwd, text, model, images }) {
+    const m = model && model !== 'default' ? model : null;
+    const r = await cxApi('thread/start', { cwd: cwd || ROOT, ...(m ? { model: m } : {}), approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+    const id = r.thread.id;
+    cx.loaded.add(id); if (m) cx.modelOf.set(id, m);
+    await cxTurn(id, text || (images?.length ? '' : 'Hi'), images);
+    return { id };
+  },
+  async prompt(id, { text, images }) { await cxEnsureLoaded(id); await cxTurn(id, text, images); return { ok: true }; },
+  async interrupt(id) {
+    const turnId = cx.turnOf.get(id);
+    if (turnId) await cxApi('turn/interrupt', { threadId: id, turnId }).catch(() => {});
+    return { ok: true };
+  },
+  async rename(id, title) { await cxApi('thread/name/set', { threadId: id, name: title }); emit({ type: 'changed', backend: 'codex', sessionId: id }); return { ok: true }; },
+  async remove(id) {
+    await codex.interrupt(id);
+    await cxApi('thread/delete', { threadId: id });
+    cx.loaded.delete(id); cx.modelOf.delete(id);
+    emit({ type: 'changed', backend: 'codex', sessionId: id });
+    return { ok: true };
+  },
+  async pending(sessionId) { return [...cx.pending.values()].map((p) => p.item).filter((p) => !sessionId || p.sessionId === sessionId); },
+  async answer(pid, body) {
+    const p = cx.pending.get(pid);
+    if (!p) throw new Error(t('這個問題已經不存在', 'This question is gone'));
+    cx.pending.delete(pid);
+    if (p.item.kind === 'form') {
+      const answers = {};
+      for (const [k, v] of Object.entries(body.answers || {})) answers[k] = { answers: Array.isArray(v) ? v.map(String) : [String(v)] };
+      cxSend({ id: p.rpcId, result: { answers } });
+    } else {
+      const decision = ['accept', 'acceptForSession'].includes(body.optionId) ? body.optionId : 'decline';
+      cxSend({ id: p.rpcId, result: { decision } });
+    }
+    emit({ type: 'pending', backend: 'codex', sessionId: p.item.sessionId });
+    return { ok: true };
+  },
+  async models() {
+    const r = await cxApi('model/list', {});
+    const list = (r.data || []).map((m) => ({ id: m.model || m.id, name: m.displayName || m.model, common: !m.hidden, def: m.isDefault }));
+    return [{ id: 'default', name: t('預設', 'Default'), common: true }, ...list.sort((a, b) => (b.common - a.common) || (b.def - a.def))].map(({ def, ...m }) => m);
+  },
+  async setModel(id, { model }) { if (model && model !== 'default') cx.modelOf.set(id, model); else cx.modelOf.delete(id); return { ok: true }; },
+};
+
+const BACKENDS = { opencode, claude, codex };
+INSTALLED.codex = !!CODEX_EXE;
+function toolsState() { return Object.fromEntries(Object.keys(INSTALLED).map((k) => [k, { installed: !!INSTALLED[k], enabled: !!INSTALLED[k] && CFG.tools?.[k] !== false }])); }
 
 // Claude Code's own model list. Asking needs a short-lived Claude Code process (no prompt is sent, so it costs
 // nothing); the answer is kept for 6 hours. Falls back to the known current models if that fails.
@@ -933,7 +1157,15 @@ const server = http.createServer(async (req, res) => {
   // For the RemoteDeck.exe window (this PC only): pairing info and the QR code as PNG.
   if (p === '/local/info' && local) {
     const tip = tailscaleIp();
-    return send(res, 200, { host: tip ? `${tip}:${CFG.port}` : '', token: CFG.token, tailscale: !!tip, port: CFG.port, backends: HAS, version: VERSION, shareDir: SHARE_DIR });
+    return send(res, 200, { host: tip ? `${tip}:${CFG.port}` : '', token: CFG.token, tailscale: !!tip, port: CFG.port, backends: enabledTools(), tools: toolsState(), version: VERSION, shareDir: SHARE_DIR });
+  }
+  if (p === '/local/tools' && local && req.method === 'POST') {
+    const b = await readBody(req);
+    if (!(b.name in INSTALLED)) return send(res, 400, { error: 'unknown tool' });
+    CFG.tools = { ...(CFG.tools || {}), [b.name]: !!b.on };
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(CFG, null, 2));
+    emit({ type: 'tools' });
+    return send(res, 200, { tools: toolsState() });
   }
   if (p === '/local/qr.png' && local) {
     const tip = tailscaleIp();
@@ -1032,7 +1264,7 @@ const server = http.createServer(async (req, res) => {
       return await modelChat(model, await readBody(req), res);
     }
 
-    m = p.match(/^\/api\/agents\/(opencode|claude)(\/.*)?$/);
+    m = p.match(/^\/api\/agents\/(opencode|claude|codex)(\/.*)?$/);
     if (m) {
       const b = BACKENDS[m[1]]; const rest = m[2] || '/';
       let mm;

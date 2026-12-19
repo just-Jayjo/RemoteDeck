@@ -48,8 +48,8 @@ static class L {
         { "Hide", "隱藏" },
         { "Copy", "複製" },
         { "Copied", "已複製" },
-        { "AI tools on this PC", "這台電腦的 AI 工具" },
-        { "not installed", "未安裝" },
+        { "AI tools shown on the phone", "手機上要顯示的 AI 工具" },
+        { "greyed out = not installed", "灰色＝這台電腦沒裝" },
         { "Start with Windows", "開機時自動啟動" },
         { "Language", "語言" },
         { "Open transfer folder", "打開傳輸資料夾" },
@@ -80,6 +80,7 @@ class MainForm : Form {
     int port = 7420; string host = "", token = "", shareDir = "", qrFor = null;
 
     Label title, status, tsLine, hint, addrValue, codeValue, tools, version;
+    readonly List<CheckBox> toolBoxes = new List<CheckBox>(); bool applying;
     PictureBox qr; Button showBtn, copyBtn, openShare, quitBtn; CheckBox autoStart; ComboBox lang; LinkLabel uninstall;
     Label addrLabel, codeLabel, langLabel;
 
@@ -94,7 +95,7 @@ class MainForm : Form {
             if (k.GetValue("FirstRun") == null) { SetAutoStart(true); k.SetValue("FirstRun", "done"); }
         }
 
-        Text = "RemoteDeck"; ClientSize = new Size(440, 690); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
+        Text = "RemoteDeck"; ClientSize = new Size(440, 724); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         BackColor = Ink; ForeColor = Text1; StartPosition = FormStartPosition.CenterScreen;
         try { Icon = new Icon(Path.Combine(baseDir, "app.ico")); } catch { Icon = SystemIcons.Application; }
         BuildUi(); ApplyLanguage();
@@ -152,11 +153,18 @@ class MainForm : Form {
         copyBtn = Btn(356, 446, 60, Cyan); copyBtn.Height = 28;
         copyBtn.Click += delegate { if (token != "") { Clipboard.SetText(token); copyBtn.Text = L.T("Copied"); } };
         tools = Lbl(26, 488, 390, 22, 9.5f, Muted);
-        autoStart = new CheckBox { Left = 26, Top = 520, Width = 250, Height = 26, ForeColor = Text1, BackColor = Color.Transparent };
+        // One switch per AI tool: the phone shows a tab for each one that is on. Not installed = greyed out.
+        int x = 26;
+        foreach (var kv in new[] { new[] { "opencode", "OpenCode" }, new[] { "claude", "Claude Code" }, new[] { "codex", "Codex" } }) {
+            var cb = new CheckBox { Left = x, Top = 512, Width = 130, Height = 26, Text = kv[1], ForeColor = Text1, BackColor = Color.Transparent, Tag = kv[0], Enabled = false };
+            cb.CheckedChanged += delegate { if (!applying) SetTool((string)cb.Tag, cb.Checked); };
+            toolBoxes.Add(cb); Controls.Add(cb); x += 132;
+        }
+        autoStart = new CheckBox { Left = 26, Top = 554, Width = 250, Height = 26, ForeColor = Text1, BackColor = Color.Transparent };
         autoStart.Checked = IsAutoStart(); autoStart.CheckedChanged += delegate { SetAutoStart(autoStart.Checked); };
         Controls.Add(autoStart);
-        langLabel = Lbl(26, 556, 110, 24, 10, Muted);
-        lang = new ComboBox { Left = 136, Top = 552, Width = 150, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Panel, ForeColor = Text1, FlatStyle = FlatStyle.Flat };
+        langLabel = Lbl(26, 590, 110, 24, 10, Muted);
+        lang = new ComboBox { Left = 136, Top = 586, Width = 150, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Panel, ForeColor = Text1, FlatStyle = FlatStyle.Flat };
         lang.Items.AddRange(new object[] { "English", "繁體中文" }); lang.SelectedIndex = L.Zh ? 1 : 0;
         lang.SelectedIndexChanged += delegate {
             L.Zh = lang.SelectedIndex == 1;
@@ -164,12 +172,12 @@ class MainForm : Form {
             ApplyLanguage(); RebuildTrayMenu(); Reload();
         };
         Controls.Add(lang);
-        openShare = Btn(26, 600, 190, Cyan);
+        openShare = Btn(26, 634, 190, Cyan);
         openShare.Click += delegate { if (shareDir != "") { Directory.CreateDirectory(shareDir); Process.Start("explorer.exe", "\"" + shareDir + "\""); } };
-        quitBtn = Btn(226, 600, 190, Pink); quitBtn.Click += delegate { Quit(); };
-        uninstall = new LinkLabel { Left = 26, Top = 652, Width = 200, Height = 22, LinkColor = Muted, ActiveLinkColor = Pink, BackColor = Color.Transparent };
+        quitBtn = Btn(226, 634, 190, Pink); quitBtn.Click += delegate { Quit(); };
+        uninstall = new LinkLabel { Left = 26, Top = 686, Width = 200, Height = 22, LinkColor = Muted, ActiveLinkColor = Pink, BackColor = Color.Transparent };
         uninstall.Click += delegate { Uninstall(); }; Controls.Add(uninstall);
-        version = Lbl(250, 652, 166, 22, 9, Line); version.TextAlign = ContentAlignment.TopRight;
+        version = Lbl(250, 686, 166, 22, 9, Line); version.TextAlign = ContentAlignment.TopRight;
     }
 
     void ApplyLanguage() {
@@ -259,11 +267,30 @@ class MainForm : Form {
         addrValue.Text = host == "" ? "-" : host;
         if (img != null) { qr.Image = img; qrFor = host; }
         if (!ts) { qr.Image = null; qrFor = null; }
-        var b = info["backends"] as Dictionary<string, object>;
-        if (b != null) tools.Text = L.T("AI tools on this PC") + ":  OpenCode " + ((bool)b["opencode"] ? "✓" : "– " + L.T("not installed"))
-            + "   Claude " + ((bool)b["claude"] ? "✓" : "– " + L.T("not installed"));
+        tools.Text = L.T("AI tools shown on the phone") + "  (" + L.T("greyed out = not installed") + ")";
+        var tl = info.ContainsKey("tools") ? info["tools"] as Dictionary<string, object> : null;
+        if (tl != null) {
+            applying = true;
+            foreach (var cb in toolBoxes) {
+                var st = tl.ContainsKey((string)cb.Tag) ? tl[(string)cb.Tag] as Dictionary<string, object> : null;
+                bool installed = st != null && (bool)st["installed"];
+                cb.Enabled = installed; cb.Checked = installed && (bool)st["enabled"];
+            }
+            applying = false;
+        }
         version.Text = "v" + info["version"];
         ShowToken();
+    }
+
+    void SetTool(string name, bool on) {
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                using (var wc = new WebClient { Encoding = Encoding.UTF8 }) {
+                    wc.Headers[HttpRequestHeader.ContentType] = "application/json";
+                    wc.UploadString("http://127.0.0.1:" + port + "/local/tools", "{\"name\":\"" + name + "\",\"on\":" + (on ? "true" : "false") + "}");
+                }
+            } catch { }
+        });
     }
 
     // ---------- Windows integration ----------

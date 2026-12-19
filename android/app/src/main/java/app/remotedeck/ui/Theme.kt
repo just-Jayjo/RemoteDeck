@@ -53,7 +53,7 @@ fun gradPartner(c: Color): Color = when (c) {
 /** Left-to-right neon gradient for a button's border. */
 fun hGrad(c: Color, alpha: Float = 1f) = Brush.horizontalGradient(listOf(c.copy(alpha = alpha), gradPartner(c).copy(alpha = alpha)))
 /** Each agent backend has its own hue so the two chat tabs are told apart at a glance. */
-fun agentColor(backend: String): Color = if (backend == "claude") Coral else Violet
+fun agentColor(backend: String): Color = when (backend) { "claude" -> Coral; "codex" -> Magenta; else -> Violet }
 val Warn = Color(0xFFFFC53D)
 val Danger = Color(0xFFFF5A6A)
 val Text1 = Color(0xFFE4F1F6)

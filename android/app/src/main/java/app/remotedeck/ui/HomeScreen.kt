@@ -154,8 +154,9 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             RelayStatus(state)
         }
     }
-    val hardware: @Composable () -> Unit = {
-        if (s != null) Panel(accent = Accent) {
+    // hardware / footer take a modifier: on tablets the last panel of each column stretches so both columns end level.
+    val hardware: @Composable (Modifier) -> Unit = { m ->
+        if (s != null) Panel(m, accent = Accent) {
             SectionTitle(tr("硬體", "Hardware"), color = Accent, index = "02")
             Meter("CPU", Accent, s.cpu / 100f, "${s.cpu}%")
             Meter(tr("記憶體", "Memory"), Violet, s.ramUsedMB.toFloat() / s.ramTotalMB.coerceAtLeast(1), "%.1f / %.0f GB".format(s.ramUsedMB / 1024f, s.ramTotalMB / 1024f))
@@ -195,7 +196,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
                     Modifier.fillMaxWidth().clip(BtnShape).clickable { state.openSession(ag, se.id); onAgent(ag.backend) }.padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Glyph(if (ag.backend == "claude") R.drawable.ic_nav_claude else R.drawable.ic_nav_opencode, tint = if (ag.backend == "claude") Coral else Violet, size = 18)
+                    Glyph(agentIcon(ag.backend), tint = agentColor(ag.backend), size = 18)
                     Spacer(Modifier.width(10.dp))
                     Text(se.title, color = Text1, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     if (se.busy) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = Accent)
@@ -204,8 +205,8 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             }
         }
     }
-    val footer: @Composable () -> Unit = {
-        Panel(accent = Warn) {
+    val footer: @Composable (Modifier) -> Unit = { m ->
+        Panel(m, accent = Warn) {
             SectionTitle(tr("設定", "Settings"), color = Warn, index = "04")
             SettingRow(
                 tr("這台當家中喚醒中繼", "Use this phone as home wake relay"),
@@ -219,7 +220,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             val ctx = LocalContext.current
             SettingRow(tr("語言", "Language"), if (Lang.zh) "繁體中文" else "English", Accent, action = if (Lang.zh) "繁體中文" else "English") { Lang.set(ctx, !Lang.zh) }
             // Which AI tools get a tab. A tool the PC does not have is always hidden.
-            listOf("opencode" to "OpenCode", "claude" to "Claude").filter { s?.backends?.get(it.first) != false }.forEach { (b, name) ->
+            listOf("opencode" to "OpenCode", "codex" to "Codex", "claude" to "Claude").filter { s?.backends?.get(it.first) != false }.forEach { (b, name) ->
                 val on = b !in state.hidden
                 SettingRow(tr("顯示 $name", "Show $name"), "", if (on) Accent else Muted, action = if (on) tr("顯示", "Shown") else tr("隱藏", "Hidden")) { state.setShown(b, !on) }
             }
@@ -230,23 +231,25 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth >= 720.dp) {
-            Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            // One scroll for the page; the two columns share the taller one's height and their last panels stretch
+            // to fill it, so left and right always end at the same line (user: avoid one side long, one short).
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 header()
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxSize()) {
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); hardware(); models() }
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) { recent(); footer() }
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); models(); hardware(Modifier.weight(1f)) }
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { recent(); footer(Modifier.weight(1f)) }
                 }
             }
         } else {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                header(); wake(); pending(); actions(); recent(); hardware(); models(); footer()
+                header(); wake(); pending(); actions(); recent(); hardware(Modifier); models(); footer(Modifier)
             }
         }
     }
 }
 
 private val homeTime = java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.TAIWAN)
-fun agentIcon(backend: String) = if (backend == "claude") R.drawable.ic_nav_claude else R.drawable.ic_nav_opencode
+fun agentIcon(backend: String) = when (backend) { "claude" -> R.drawable.ic_nav_claude; "codex" -> R.drawable.ic_nav_codex; else -> R.drawable.ic_nav_opencode }
 /**
  * Home wake relay at a glance: is there an old phone at home that can wake the PC from outside?
  * Checked straight from this phone over Tailscale once a minute, so it stays true while the PC sleeps.
@@ -278,7 +281,7 @@ private fun RelayStatus(state: AppState) {
     }
 }
 
-fun agentName(backend: String) = if (backend == "claude") "Claude" else "OpenCode"
+fun agentName(backend: String) = when (backend) { "claude" -> "Claude"; "codex" -> "Codex"; else -> "OpenCode" }
 
 /** One button: shows the link state and toggles pause. Pausing keeps the address and code (no logout). */
 @Composable

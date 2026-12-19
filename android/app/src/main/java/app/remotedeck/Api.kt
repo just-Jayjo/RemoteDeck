@@ -25,7 +25,7 @@ data class Status(
     val host: String, val cpu: Int, val ramUsedMB: Int, val ramTotalMB: Int, val gpu: Gpu?,
     val models: List<ModelInfo>, val opencodeRunning: Boolean, val projects: List<String>, val wol: Wol?, val relay: Relay? = null,
     /** Which AI tools the PC has installed (older servers send nothing: assume both). */
-    val backends: Map<String, Boolean> = mapOf("opencode" to true, "claude" to true),
+    val backends: Map<String, Boolean> = mapOf("opencode" to true, "claude" to true, "codex" to false),
 )
 data class Session(val id: String, val title: String, val updated: Long, val cwd: String, val model: String, val busy: Boolean)
 /** type: text / reasoning / tool / image. For image, `src` is a PC file path (fetched via /api/image) or an http(s) URL. */
@@ -82,7 +82,7 @@ class Api(val host: String, private val token: String) {
             projects = o.optJSONArray("projects")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             wol = o.optJSONObject("wol")?.let { Wol(it.str("mac"), it.str("broadcast"), it.str("lanIp")) },
             relay = o.optJSONObject("relay")?.let { Relay(it.str("addr"), it.str("name"), it.optLong("seen")) },
-            backends = o.optJSONObject("backends")?.let { b -> mapOf("opencode" to b.optBoolean("opencode", true), "claude" to b.optBoolean("claude", true)) } ?: mapOf("opencode" to true, "claude" to true),
+            backends = o.optJSONObject("backends")?.let { b -> b.keys().asSequence().associateWith { k -> b.optBoolean(k, false) } } ?: mapOf("opencode" to true, "claude" to true),
         )
     }
 
