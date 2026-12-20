@@ -708,6 +708,7 @@ const cl = {
   modelOf: new Map(),  // sessionId -> model alias
   effortOf: new Map(), // sessionId -> low|medium|high|xhigh|max
   lastModel: new Map(), // sessionId -> model id of the last answer
+  renamedAt: new Map(), // sessionId -> when the phone renamed it (newer than the desktop name = phone's name wins)
   ctxCache: new Map(),  // sessionId -> { at, used, max } for chats not running
   modeOf: new Map(),   // sessionId -> default|acceptEdits|plan
 };
@@ -853,6 +854,11 @@ function clMapMessages(list) {
 const claude = {
   async sessions() {
     const all = (await listSessions({ limit: 60, includeProgrammatic: true })).filter((s) => !s.archived);
+    const dt = desktopTitles();
+    for (const s of all) {
+      const d = dt.get(s.sessionId);
+      if (d && !(cl.renamedAt.get(s.sessionId) > d.at)) s.customTitle = d.title;
+    }
     // A long chat that Claude continues gets a new session with the same name (and no first prompt), so the list
     // showed it twice or more. Keep only the newest part of each named chat, like the Claude desktop app does.
     // The continued part often has no cwd: take it from an older part so replies run in the right folder.
@@ -948,10 +954,12 @@ const claude = {
   async limits() { return claudeLimits(); },
 
   // Stops a running turn first, then deletes the transcript (SDK deleteSession searches all project folders).
-  // Same title the desktop app shows (the SDK writes it into the session file).
+  // Writes the name into the transcript. The desktop app keeps its own name; until the server restarts the phone's
+  // newer name wins over it (cl.renamedAt), after that the desktop name shows again.
   async rename(id, title) {
     if (!cl.cwdOf.has(id)) await claude.sessions();
     await renameSession(id, title, cl.cwdOf.has(id) ? { dir: cl.cwdOf.get(id) } : undefined);
+    cl.renamedAt.set(id, Date.now());
     emit({ type: 'changed', backend: 'claude', sessionId: id });
     return { ok: true };
   },
@@ -1307,6 +1315,34 @@ async function claudeLastModel(id) {
     if (mdl && mdl !== '<synthetic>') { cl.lastModel.set(id, mdl); return mdl; }
   }
   return null;
+}
+
+// Names given in the Claude desktop app live in its own files, not in the chat transcript (user: a chat renamed on
+// the PC kept its old name on the phone). Read them (read-only): %LOCALAPPDATA%\Claude-Data\*\claude-code-sessions\
+// <account>\<org>\local_*.json -> { cliSessionId, title, titleSetAtMs }. Missing folder (no desktop app) = nothing.
+const desktopTitleCache = new Map(); // file -> { mtime, id, title, at }
+function desktopTitles() {
+  const out = new Map();
+  const root = path.join(process.env.LOCALAPPDATA || '', 'Claude-Data');
+  const dirs = (d) => { try { return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name)); } catch { return []; } };
+  for (const inst of dirs(root)) for (const acct of dirs(path.join(inst, 'claude-code-sessions'))) for (const org of dirs(acct)) {
+    let files = [];
+    try { files = fs.readdirSync(org).filter((f) => /^local_.*\.json$/.test(f)); } catch { continue; }
+    for (const f of files) {
+      const fp = path.join(org, f);
+      try {
+        const mtime = fs.statSync(fp).mtimeMs;
+        let c = desktopTitleCache.get(fp);
+        if (!c || c.mtime !== mtime) {
+          const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
+          c = { mtime, id: j.cliSessionId, title: j.title, at: Number(j.titleSetAtMs) || 0 };
+          desktopTitleCache.set(fp, c);
+        }
+        if (c.id && c.title) { const o = out.get(c.id); if (!o || c.at > o.at) out.set(c.id, c); }
+      } catch { /* being written: next poll */ }
+    }
+  }
+  return out;
 }
 
 // Slash commands and skills Claude Code sees in a folder (the user's own included). Needs a short-lived
