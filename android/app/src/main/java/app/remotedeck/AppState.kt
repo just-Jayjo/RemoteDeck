@@ -123,7 +123,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
         hidden = if (show) hidden - backend else hidden + backend
         prefs.edit().putStringSet("hiddenTools", hidden).apply()
     }
-    fun toolShown(backend: String) = backend !in hidden && status?.backends?.get(backend) != false
+    /** AI tools the PC offers. Remembered from the last status, so a phone that cannot reach the PC (Tailscale off)
+     *  keeps showing the same tabs instead of every tool. Before the first status: OpenCode and Claude. */
+    var backends by mutableStateOf(prefs.getString("backends", null)?.split(',')?.filter { it.isNotBlank() }?.toSet() ?: setOf("opencode", "claude"))
+        private set
+    fun toolShown(backend: String) = backend !in hidden && backend in backends
 
     var paused by mutableStateOf(prefs.getBoolean("paused", false))
         private set
@@ -328,6 +332,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         r.getOrNull()?.let { st ->
             status = st
+            val on = st.backends.filterValues { it }.keys
+            if (on != backends) { backends = on; prefs.edit().putString("backends", on.joinToString(",")).apply() }
             st.relay?.takeIf { it.addr.isNotBlank() && it.addr != relay?.addr }?.let { r ->
                 relay = r
                 prefs.edit().putString("relayAddr", r.addr).putString("relayName", r.name).apply()

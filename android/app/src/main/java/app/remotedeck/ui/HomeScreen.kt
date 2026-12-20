@@ -79,6 +79,7 @@ fun SetupScreen(state: AppState) {
                 enabled = !busy && host.length > 4 && token.isNotBlank(), modifier = Modifier.fillMaxWidth().height(52.dp),
             )
             Text(tr("手機和電腦都要開著 Tailscale，並登入同一個帳號。", "Both the phone and the PC need Tailscale on, signed in to the same account."), color = Muted, style = MaterialTheme.typography.bodySmall)
+            TailscaleBatteryHint()
         }
     }
 }
@@ -122,6 +123,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
         if (!state.online && !state.paused) Panel(highlight = true) {
             Text(tr("連不上電腦", "Can't reach the PC"), fontWeight = FontWeight.SemiBold, color = Signal)
             Text(tr("可能在休眠、伺服器還沒啟動，或手機 Tailscale 沒連線。電腦重新開機後約一分鐘會自動連回。", "It may be asleep, RemoteDeck may not be running yet, or Tailscale is off on this phone. After a restart it reconnects in about a minute."), color = Muted, style = MaterialTheme.typography.bodyMedium)
+            TailscaleBatteryHint()
             Text(
                 when {
                     state.wol == null -> tr("電腦醒著時先連線一次，App 才會記住喚醒資訊。", "Connect once while the PC is awake so the app learns how to wake it.")
@@ -216,6 +218,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
                 tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插著充電，外面就能喚醒電腦", "Leave an old phone at home on Wi-Fi with Tailscale on and charging, and you can wake the PC from anywhere"),
                 if (state.relayMode) Accent else Muted, action = if (state.relayMode) tr("已開啟", "On") else tr("關閉", "Off"),
             ) { state.toggleRelayMode(!state.relayMode) }
+            if (state.relayMode) TailscaleBatteryHint()
             Text(
                 state.relay?.let { tr("目前的中繼：${it.name.ifBlank { it.addr.substringBefore(':') }}", "Current relay: ${it.name.ifBlank { it.addr.substringBefore(':') }}") } ?: tr("還沒有中繼手機", "No relay phone yet"),
                 color = Muted, style = MaterialTheme.typography.labelSmall,
@@ -223,7 +226,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             val ctx = LocalContext.current
             SettingRow(tr("語言", "Language"), if (Lang.zh) "繁體中文" else "English", Accent, action = if (Lang.zh) "繁體中文" else "English") { Lang.set(ctx, !Lang.zh) }
             // Which AI tools get a tab. A tool the PC does not have is always hidden.
-            listOf("opencode" to "OpenCode", "codex" to "Codex", "claude" to "Claude").filter { s?.backends?.get(it.first) != false }.forEach { (b, name) ->
+            listOf("opencode" to "OpenCode", "codex" to "Codex", "claude" to "Claude").filter { it.first in state.backends }.forEach { (b, name) ->
                 val on = b !in state.hidden
                 SettingRow(tr("顯示 $name", "Show $name"), "", if (on) Accent else Muted, action = if (on) tr("顯示", "Shown") else tr("隱藏", "Hidden")) { state.setShown(b, !on) }
             }
@@ -370,3 +373,23 @@ fun openMoonlight(ctx: android.content.Context) {
 }
 
 private val recentFmt = java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.US)
+
+/**
+ * Phones (Samsung especially) put Tailscale to sleep to save battery, which silently cuts the link to the PC and the
+ * relay. Found by the user: their phone showed "relay offline" until Tailscale's battery limit was turned off.
+ * The button opens Tailscale's own App info page, where Battery → Unrestricted is one tap away.
+ */
+@Composable
+fun TailscaleBatteryHint() {
+    val ctx = LocalContext.current
+    Text(
+        tr("如果常常斷線：到 Tailscale 的「應用程式資訊 → 電池」改成「不受限制」，不然手機省電時會把它關掉。",
+            "Keeps disconnecting? In Tailscale's App info → Battery, choose Unrestricted, or the phone shuts it down to save power."),
+        color = Muted, style = MaterialTheme.typography.bodySmall,
+    )
+    GhostButton(tr("打開 Tailscale 設定", "Open Tailscale settings"), onClick = {
+        val i = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:com.tailscale.ipn"))
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { ctx.startActivity(i) }
+    }, modifier = Modifier.fillMaxWidth())
+}

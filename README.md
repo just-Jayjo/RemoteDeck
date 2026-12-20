@@ -56,3 +56,7 @@ Never share `config.json`: it contains your pairing code.
 ## License
 
 MIT. Fonts and icons: see `licenses/`.
+
+## Troubleshooting
+
+- **The phone keeps disconnecting / "relay offline":** Android battery saving can shut Tailscale down. Open Tailscale's App info → Battery and choose **Unrestricted** (the app has a button for this). Do the same on the relay phone.
