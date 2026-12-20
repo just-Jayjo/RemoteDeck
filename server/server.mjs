@@ -32,6 +32,24 @@ function saveImages(images) {
     return { file, mime, data };
   });
 }
+const FILE_NOTE = '[附件]'; // marks an attached-file line; the AI opens the file with its own tools
+/** Files from the phone (documents, zips…): saved under uploads/, one marked path line each is added to the prompt. */
+function withFiles(body) {
+  const files = Array.isArray(body.files) ? body.files.slice(0, 6) : [];
+  if (!files.length) return body;
+  fs.mkdirSync(UPLOADS, { recursive: true });
+  const lines = files.map((f, i) => {
+    const data = String(f.data || '').replace(/^data:[^,]+,/, '');
+    if (data.length > 28_000_000) throw new Error(t('檔案太大（上限 20 MB）', 'File too large (20 MB max)'));
+    const name = String(f.name || `file-${i}`).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(-120) || `file-${i}`;
+    const dir = path.join(UPLOADS, `${Date.now()}-${i}`); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    return `${FILE_NOTE} ${file}`;
+  });
+  const note = t('（上面［附件］是使用者從手機傳來的檔案，請用你的工具打開來看。）', '(The [附件] lines above are files the user sent from the phone; open them with your tools.)');
+  return { ...body, text: [body.text || '', ...lines, note].filter(Boolean).join('\n') };
+}
 /** Text sent to the agent: the user's words plus one marked line per attached image (absolute path). */
 function withImageNotes(text, saved) {
   return [text || '', ...saved.map((x) => `${IMG_NOTE} ${x.file}`)].filter(Boolean).join('\n');
@@ -41,8 +59,10 @@ function textWithImages(text) {
   const parts = []; const keep = [];
   for (const line of String(text || '').split('\n')) {
     const m = line.match(/^\[附圖\]\s*(?:請用 read 工具看這張圖：)?(.+)$/);
+    const f = line.match(/^\[附件\]\s*(.+)$/);
     if (m && IMG_EXT.test(m[1].trim())) parts.push({ type: 'image', src: m[1].trim() });
-    else if (!line.startsWith('（上面［附圖］')) keep.push(line); // our note to the AI, not something the user typed
+    else if (f) keep.push('📎 ' + path.basename(f[1].trim()));
+    else if (!line.startsWith('（上面［附圖］') && !line.startsWith('（上面［附件］') && !line.startsWith('(The [附件]')) keep.push(line); // our note to the AI, not something the user typed
   }
   const t = keep.join('\n').trim();
   return t ? [{ type: 'text', text: t }, ...parts] : parts;
@@ -552,6 +572,14 @@ const opencode = {
     return { id: s.id };
   },
   async prompt(id, { text, images }) {
+    // "/skill:<id> rest" = attach that skill; "/<command> rest" = run one of OpenCode's commands.
+    const sk = !images?.length && String(text || '').match(/^\/skill:(\S+)\s*([\s\S]*)$/);
+    if (sk) { await ocApi('POST', `/api/session/${id}/prompt`, { text: sk[2] || sk[1], skills: [{ id: sk[1] }] }); ocWasBusy.add(id); return { ok: true }; }
+    const cm = !images?.length && !isCompact(text, images) && String(text || '').match(/^\/([\w:.-]+)\s*([\s\S]*)$/);
+    if (cm && ((await ocApi('GET', '/api/command').catch(() => ({ data: [] }))).data || []).some((x) => x.name === cm[1])) {
+      await ocApi('POST', `/api/session/${id}/command`, { name: cm[1], text: cm[2] || '' }); ocWasBusy.add(id); return { ok: true };
+    }
+    if (isCompact(text, images)) { await ocApi('POST', `/api/session/${id}/compact`); ocWasBusy.add(id); emit({ type: 'changed', backend: 'opencode', sessionId: id }); return { ok: true }; }
     // OpenCode gets the image as a file path; its read tool shows images to vision-capable models.
     const saved = saveImages(images);
     const body = saved.length ? withImageNotes(text, saved) + '\n（上面［附圖］是使用者從手機傳來的圖片，請用 read 工具打開來看。）' : text;
@@ -603,7 +631,46 @@ const opencode = {
     await ocApi('POST', `/api/session/${id}/model`, { model: { providerID, id: rest.join('/') } });
     return { ok: true };
   },
+  // Context = what the last answer was given (input + cache) plus what it wrote; the limit comes from the model.
+  async context(id) {
+    const [ses, msgs] = await Promise.all([ocApi('GET', `/api/session/${id}`), ocApi('GET', `/api/session/${id}/message?limit=30&order=desc`)]);
+    const last = (msgs.data.items || msgs.data || []).find((x) => x.tokens && (x.tokens.input || x.tokens.cache?.read));
+    const k = last?.tokens; const used = k ? (k.input || 0) + (k.cache?.read || 0) + (k.cache?.write || 0) + (k.output || 0) : 0;
+    const m = await ocModelInfo(ses.data?.model);
+    return { used, max: m?.limit?.context || null };
+  },
+  async options(id) {
+    const [ses, agents] = await Promise.all([ocApi('GET', `/api/session/${id}`), ocApi('GET', '/api/agent')]);
+    const m = await ocModelInfo(ses.data?.model);
+    return {
+      efforts: (m?.variants || []).map((v) => v.id), effort: ses.data?.model?.variant || '',
+      modes: (agents.data || []).filter((a) => a.mode === 'primary' && !a.hidden).map((a) => ({ id: a.id, name: a.name || a.id, description: a.description || '' })),
+      mode: ocModeOf.get(id) || 'build',
+    };
+  },
+  async setOptions(id, { effort, mode }) {
+    if (effort !== undefined) {
+      const cur = (await ocApi('GET', `/api/session/${id}`)).data?.model;
+      if (cur) await ocApi('POST', `/api/session/${id}/model`, { model: { providerID: cur.providerID, id: cur.id, ...(effort ? { variant: effort } : {}) } });
+    }
+    if (mode) { await ocApi('POST', `/api/session/${id}/agent`, { agent: mode }); ocModeOf.set(id, mode); }
+    return { ok: true };
+  },
+  async commands() {
+    const [c, k] = await Promise.all([ocApi('GET', '/api/command').catch(() => ({ data: [] })), ocApi('GET', '/api/skill').catch(() => ({ data: [] }))]);
+    return [
+      ...(c.data || []).map((x) => ({ name: x.name, description: x.description || '', kind: 'command', insert: `/${x.name} ` })),
+      ...(k.data || []).map((x) => ({ name: x.name || x.id, description: x.description || '', kind: 'skill', insert: `/skill:${x.id} ` })),
+    ];
+  },
 };
+const ocModeOf = new Map();
+let ocModelCache = null;
+async function ocModelInfo(sel) {
+  if (!sel) return null;
+  if (!ocModelCache || Date.now() - ocModelCache.at > 60_000) ocModelCache = { at: Date.now(), list: (await ocApi('GET', '/api/model')).data || [] };
+  return ocModelCache.list.find((m) => m.id === sel.id && m.providerID === sel.providerID) || null;
+}
 
 // ---------- Claude Code backend ----------
 const cl = {
@@ -611,6 +678,8 @@ const cl = {
   pending: new Map(),  // id -> { item, resolve, input, suggestions }
   cwdOf: new Map(),    // sessionId -> cwd
   modelOf: new Map(),  // sessionId -> model alias
+  effortOf: new Map(), // sessionId -> low|medium|high|xhigh|max
+  modeOf: new Map(),   // sessionId -> default|acceptEdits|plan
 };
 function inputQueue() {
   const items = []; let wake = null; let closed = false;
@@ -627,6 +696,10 @@ function inputQueue() {
     },
   };
 }
+// "/compact" from the phone = shrink the conversation's context. Claude Code understands the
+// command itself; OpenCode and Codex have their own compact calls (see their prompt()).
+const isCompact = (text, images) => !(images && images.length) && /^\/compact\s*$/i.test(String(text || '').trim());
+
 function summarizeInput(tool, input) {
   if (input.command) return String(input.command);
   if (input.file_path) return `${input.file_path}${input.old_string ? t('\n（修改內容）', '\n(edit)') : ''}`;
@@ -659,7 +732,7 @@ function makeCanUseTool(getSid) {
     emit({ type: 'pending', added: true, backend: 'claude', sessionId });
   });
 }
-function startClaudeRun({ resume, cwd, model }) {
+function startClaudeRun({ resume, cwd, model, effort, mode }) {
   const queue = inputQueue();
   const run = { push: queue.push.bind(queue), close: queue.close.bind(queue), busy: false, lastUsed: Date.now(), sessionId: resume, q: null };
   run.q = query({
@@ -669,7 +742,8 @@ function startClaudeRun({ resume, cwd, model }) {
       ...(resume ? { resume } : {}),
       ...(model && model !== 'default' ? { model } : {}),
       canUseTool: makeCanUseTool(() => run.sessionId),
-      permissionMode: 'default',
+      permissionMode: mode || 'default',
+      ...(effort ? { effort } : {}),
       settingSources: ['user', 'project', 'local'],
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       ...CLAUDE_OPTS,
@@ -790,7 +864,7 @@ const claude = {
     let run = cl.runs.get(id);
     if (!run) {
       if (!cl.cwdOf.has(id)) await claude.sessions();
-      run = startClaudeRun({ resume: id, cwd: cl.cwdOf.get(id), model: cl.modelOf.get(id) });
+      run = startClaudeRun({ resume: id, cwd: cl.cwdOf.get(id), model: cl.modelOf.get(id), effort: cl.effortOf.get(id), mode: cl.modeOf.get(id) });
       cl.runs.set(id, run);
     }
     run.busy = true; run.lastUsed = Date.now(); run.push(userMsg(text, saved));
@@ -798,6 +872,41 @@ const claude = {
     return { ok: true };
   },
   async interrupt(id) { const r = cl.runs.get(id); if (r) await r.q.interrupt().catch(() => {}); return { ok: true }; },
+  // Live session: Claude Code's own count. Otherwise the usage of the last answer on disk (limit unknown then).
+  async context(id) {
+    const run = cl.runs.get(id);
+    if (run?.q) {
+      try { const u = await run.q.getContextUsage({ detail: 'summary' }); return { used: u.totalTokens, max: u.maxTokens }; } catch { /* fall back */ }
+    }
+    const list = await getSessionMessages(id, {});
+    for (let i = list.length - 1; i >= 0; i--) {
+      const u = list[i].message?.usage;
+      if (list[i].type === 'assistant' && u) return { used: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.output_tokens || 0), max: null };
+    }
+    return { used: 0, max: null };
+  },
+  async options(id) {
+    return {
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'], effort: cl.effortOf.get(id) || '',
+      modes: [
+        { id: 'default', name: t('每次詢問', 'Ask first'), description: t('改檔案、執行指令前先問你', 'Asks before editing files or running commands') },
+        { id: 'acceptEdits', name: t('自動接受編輯', 'Accept edits'), description: t('改檔案不用問，執行指令仍會問', 'Edits files without asking; still asks for commands') },
+        { id: 'plan', name: t('計畫模式', 'Plan mode'), description: t('只研究和提計畫，不動檔案', 'Researches and plans only; changes nothing') },
+      ],
+      mode: cl.modeOf.get(id) || 'default',
+    };
+  },
+  async setOptions(id, { effort, mode }) {
+    const run = cl.runs.get(id);
+    if (effort !== undefined) {
+      if (effort) cl.effortOf.set(id, effort); else cl.effortOf.delete(id);
+      if (run?.q) await run.q.applyFlagSettings({ effortLevel: effort || undefined }).catch(() => {});
+    }
+    if (mode) { cl.modeOf.set(id, mode); if (run?.q) await run.q.setPermissionMode(mode).catch(() => {}); }
+    return { ok: true };
+  },
+  async commands(cwd) { return claudeCommandList(cwd); },
+
   // Stops a running turn first, then deletes the transcript (SDK deleteSession searches all project folders).
   // Same title the desktop app shows (the SDK writes it into the session file).
   async rename(id, title) {
@@ -835,9 +944,14 @@ const claude = {
   },
   // The aliases first (they always point at the newest model), then every model Claude Code offers this account.
   async models() {
-    const common = [{ id: 'default', name: t('預設', 'Default'), common: true }, { id: 'opus', name: 'Opus', common: true },
-      { id: 'sonnet', name: 'Sonnet', common: true }, { id: 'haiku', name: 'Haiku', common: true }];
-    const more = (await claudeModelList()).filter((m) => !common.some((c) => c.id === m.value))
+    // Names with the version (user: "Opus 5.5", not just "Opus"); the aliases always point at the newest one.
+    const list = await claudeModelList();
+    const ver = (v, fb) => list.find((m) => m.value === v)?.displayName || fb;
+    const defOf = (list.find((m) => m.value === 'default')?.description || '').split(' · ')[0];
+    const aliases = ['opus', 'sonnet', 'haiku', 'fable'].filter((v) => list.some((m) => m.value === v) || v !== 'fable');
+    const common = [{ id: 'default', name: t('預設', 'Default') + (defOf ? `（${defOf}）` : ''), common: true },
+      ...aliases.map((v) => ({ id: v, name: ver(v, v[0].toUpperCase() + v.slice(1)), common: true }))];
+    const more = list.filter((m) => !common.some((c) => c.id === m.value))
       .map((m) => ({ id: m.value, name: m.displayName || m.value, common: false }));
     return [...common, ...more];
   },
@@ -867,6 +981,7 @@ const cx = {
   pending: new Map(),   // pending id -> { item, rpcId, method }
   turnOf: new Map(),    // threadId -> running turn id
   busy: new Set(), loaded: new Set(), modelOf: new Map(),
+  effortOf: new Map(), modeOf: new Map(), usage: new Map(), // threadId -> effort / 'ask'|'auto' / { used, max }
 };
 function cxSend(msg) { cx.proc.stdin.write(JSON.stringify(msg) + '\n'); }
 function cxStart() {
@@ -922,6 +1037,8 @@ function cxOnMessage(m) {
       emit({ type: 'changed', backend: 'codex', sessionId: sid, error: p.turn?.error?.message });
       emitDone('codex', sid, p.turn?.error?.message);
       break;
+    case 'thread/tokenUsage/updated':
+      cx.usage.set(sid, { used: p.tokenUsage?.last?.totalTokens || 0, max: p.tokenUsage?.modelContextWindow || null }); break;
     case 'thread/status/changed':
       if (p.status?.type === 'active') cx.busy.add(sid); else cx.busy.delete(sid);
       emit({ type: 'changed', backend: 'codex', sessionId: sid }); break;
@@ -1004,7 +1121,8 @@ async function cxTurn(id, text, images) {
   const saved = saveImages(images);
   const input = [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...saved.map((x) => ({ type: 'localImage', path: x.file }))];
   const model = cx.modelOf.get(id);
-  const r = await cxApi('turn/start', { threadId: id, input, ...(model ? { model } : {}) });
+  const effort = cx.effortOf.get(id);
+  const r = await cxApi('turn/start', { threadId: id, input, ...(model ? { model } : {}), ...(effort ? { effort } : {}), approvalPolicy: cx.modeOf.get(id) === 'auto' ? 'never' : 'on-request' });
   cx.busy.add(id); if (r?.turn?.id) cx.turnOf.set(id, r.turn.id);
   emit({ type: 'changed', backend: 'codex', sessionId: id });
 }
@@ -1028,7 +1146,11 @@ const codex = {
     await cxTurn(id, text || (images?.length ? '' : 'Hi'), images);
     return { id };
   },
-  async prompt(id, { text, images }) { await cxEnsureLoaded(id); await cxTurn(id, text, images); return { ok: true }; },
+  async prompt(id, { text, images }) {
+    await cxEnsureLoaded(id);
+    if (isCompact(text, images)) { await cxApi('thread/compact/start', { threadId: id }); emit({ type: 'changed', backend: 'codex', sessionId: id }); return { ok: true }; }
+    await cxTurn(id, text, images); return { ok: true };
+  },
   async interrupt(id) {
     const turnId = cx.turnOf.get(id);
     if (turnId) await cxApi('turn/interrupt', { threadId: id, turnId }).catch(() => {});
@@ -1064,11 +1186,59 @@ const codex = {
     return [{ id: 'default', name: t('預設', 'Default'), common: true }, ...list.sort((a, b) => (b.common - a.common) || (b.def - a.def))].map(({ def, ...m }) => m);
   },
   async setModel(id, { model }) { if (model && model !== 'default') cx.modelOf.set(id, model); else cx.modelOf.delete(id); return { ok: true }; },
+  // Codex reports usage after each turn; before the first turn since the server started it is unknown.
+  async context(id) { return cx.usage.get(id) || { used: 0, max: null }; },
+  async options(id) {
+    let efforts = ['low', 'medium', 'high'];
+    try {
+      const r = await cxApi('model/list', {}); const want = cx.modelOf.get(id);
+      const m = (r.data || []).find((x) => want ? (x.model === want || x.id === want) : x.isDefault) || (r.data || [])[0];
+      if (m?.supportedReasoningEfforts?.length) efforts = m.supportedReasoningEfforts.map((e) => e.reasoningEffort);
+    } catch { /* keep the default list */ }
+    return {
+      efforts, effort: cx.effortOf.get(id) || '',
+      modes: [
+        { id: 'ask', name: t('每次詢問', 'Ask first'), description: t('需要權限時先問你', 'Asks when it needs permission') },
+        { id: 'auto', name: t('全自動', 'Full auto'), description: t('不問直接做（仍限在專案資料夾內）', 'Never asks (still limited to the project folder)') },
+      ],
+      mode: cx.modeOf.get(id) || 'ask',
+    };
+  },
+  async setOptions(id, { effort, mode }) {
+    if (effort !== undefined) { if (effort) cx.effortOf.set(id, effort); else cx.effortOf.delete(id); }
+    if (mode) cx.modeOf.set(id, mode);
+    return { ok: true };
+  },
+  async commands(cwd) {
+    const r = await cxApi('skills/list', { cwds: [cwd] }).catch(() => ({ data: [] }));
+    const seen = new Set();
+    return (r.data || []).flatMap((e) => e.skills || []).filter((k) => !seen.has(k.name) && seen.add(k.name))
+      .map((k) => ({ name: k.name, description: k.description || '', kind: 'skill', insert: `$${k.name} ` }));
+  },
 };
 
 const BACKENDS = { opencode, claude, codex };
 INSTALLED.codex = !!CODEX_EXE;
 function toolsState() { return Object.fromEntries(Object.keys(INSTALLED).map((k) => [k, { installed: !!INSTALLED[k], enabled: !!INSTALLED[k] && CFG.tools?.[k] !== false }])); }
+
+// Slash commands and skills Claude Code sees in a folder (the user's own included). Needs a short-lived
+// Claude Code process, no prompt is sent; kept 10 minutes per folder.
+const clCmds = new Map();
+async function claudeCommandList(cwd) {
+  const hit = clCmds.get(cwd);
+  if (hit && Date.now() - hit.at < 600_000) return hit.list;
+  const input = inputQueue();
+  try {
+    const q = query({ prompt: input, options: { cwd, settingSources: ['user', 'project', 'local'], ...CLAUDE_OPTS } });
+    const raw = await Promise.race([q.supportedCommands(), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 20000))]);
+    const list = raw.filter((c) => !/\s/.test(c.name.replace(/ \(MCP\)$/, ''))).map((c) => ({ name: c.name, description: c.description || '', kind: 'command', insert: `/${c.name} ` }));
+    clCmds.set(cwd, { at: Date.now(), list });
+    return list;
+  } catch (e) {
+    console.error('claude commands:', e.message || e);
+    return [{ name: 'compact', description: t('壓縮上下文', 'Compact the context'), kind: 'command', insert: '/compact' }];
+  } finally { input.close(); }
+}
 
 // Claude Code's own model list. Asking needs a short-lived Claude Code process (no prompt is sent, so it costs
 // nothing); the answer is kept for 6 hours. Falls back to the known current models if that fails.
@@ -1273,13 +1443,17 @@ const server = http.createServer(async (req, res) => {
       let mm;
       if (req.method !== 'GET') sessCache.delete(m[1]); // anything that changes a session makes the cached list stale
       if (rest === '/sessions' && req.method === 'GET') return send(res, 200, await cachedSessions(m[1], b));
-      if (rest === '/sessions' && req.method === 'POST') return send(res, 200, await b.create(await readBody(req)));
+      if (rest === '/sessions' && req.method === 'POST') return send(res, 200, await b.create(withFiles(await readBody(req))));
       if (rest === '/models' && req.method === 'GET') return send(res, 200, await b.models());
       if (rest === '/pending' && req.method === 'GET') return send(res, 200, await b.pending(url.searchParams.get('session')));
       if ((mm = rest.match(/^\/pending\/([\w-]+)$/)) && req.method === 'POST') return send(res, 200, await b.answer(mm[1], await readBody(req)));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)$/)) && req.method === 'DELETE') return send(res, 200, await b.remove(mm[1]));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/messages$/)) && req.method === 'GET') return send(res, 200, await b.messages(mm[1]));
-      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/prompt$/)) && req.method === 'POST') return send(res, 200, await b.prompt(mm[1], await readBody(req)));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/prompt$/)) && req.method === 'POST') return send(res, 200, await b.prompt(mm[1], withFiles(await readBody(req))));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/context$/)) && req.method === 'GET') return send(res, 200, await b.context(mm[1]));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/options$/)) && req.method === 'GET') return send(res, 200, await b.options(mm[1]));
+      if ((mm = rest.match(/^\/sessions\/([\w-]+)\/options$/)) && req.method === 'POST') return send(res, 200, await b.setOptions(mm[1], await readBody(req)));
+      if (rest === '/commands' && req.method === 'GET') return send(res, 200, await b.commands(url.searchParams.get('cwd') || ROOT));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/title$/)) && req.method === 'POST') {
         const t = String((await readBody(req)).title || '').trim().slice(0, 120);
         if (!t) return send(res, 400, { error: t('名稱不能是空的', 'Name cannot be empty') });

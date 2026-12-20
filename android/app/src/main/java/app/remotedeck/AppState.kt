@@ -23,6 +23,9 @@ class AgentState(val backend: String) {
     var messages by mutableStateOf<List<Message>>(emptyList())
     var pending by mutableStateOf<List<Pending>>(emptyList())
     var models by mutableStateOf<List<AgentModel>>(emptyList())
+    var context by mutableStateOf<ContextUse?>(null)
+    var options by mutableStateOf<AgentOptions?>(null)
+    var commands by mutableStateOf<List<AgentCommand>?>(null)
     var loading by mutableStateOf(false)
     var sending by mutableStateOf(false)
     val current: Session? get() = sessions.firstOrNull { it.id == currentId }
@@ -543,8 +546,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val a = api ?: return
         agent.sending = true
         // Show the message right away; the server event will replace it with the real list.
-        val shown = listOfNotNull(text.takeIf { it.isNotBlank() }?.let { Part("text", it) }) + images.map { Part("image", src = "local:" + it.id) }
-        images.forEach { localImages[it.id] = it.preview }
+        val files = images.filter { it.preview == null }.joinToString("\n") { "📎 " + it.name }
+        val shown = listOfNotNull(listOf(text, files).filter { it.isNotBlank() }.joinToString("\n").takeIf { it.isNotBlank() }?.let { Part("text", it) }) +
+            images.filter { it.preview != null }.map { Part("image", src = "local:" + it.id) }
+        images.forEach { im -> im.preview?.let { localImages[im.id] = it } }
         val localId = "local-${System.nanoTime()}"
         agent.messages = agent.messages + Message(localId, "user", shown)
         viewModelScope.launch {
@@ -576,6 +581,29 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun interrupt(agent: AgentState) = guard { a -> agent.currentId?.let { a.interrupt(agent.backend, it) }; message = tr("已要求停止", "Stop requested") }
 
+    /** How full the open chat's context is. Quiet on failure: it is only a hint. */
+    fun loadContext(agent: AgentState) {
+        val a = api ?: return; val id = agent.currentId ?: return
+        viewModelScope.launch { runCatching { a.context(agent.backend, id) }.onSuccess { if (agent.currentId == id) agent.context = it } }
+    }
+    fun loadOptions(agent: AgentState) {
+        val a = api ?: return; val id = agent.currentId ?: return
+        viewModelScope.launch { runCatching { a.options(agent.backend, id) }.onSuccess { if (agent.currentId == id) agent.options = it } }
+    }
+    fun setEffort(agent: AgentState, effort: String) = guard { a ->
+        val id = agent.currentId ?: return@guard
+        a.setOptions(agent.backend, id, effort = effort)
+        agent.options = agent.options?.copy(effort = effort)
+        message = tr("思考強度：${effortLabel(effort)}", "Thinking: ${effortLabel(effort)}")
+    }
+    fun setMode(agent: AgentState, mode: AgentMode) = guard { a ->
+        val id = agent.currentId ?: return@guard
+        a.setOptions(agent.backend, id, mode = mode.id)
+        agent.options = agent.options?.copy(mode = mode.id)
+        message = tr("模式：${mode.name}", "Mode: ${mode.name}")
+    }
+    fun loadCommands(agent: AgentState) = guard { a -> if (agent.commands == null) agent.commands = a.commands(agent.backend, agent.current?.cwd ?: "") }
+
     fun loadModels(agent: AgentState) = guard { a -> if (agent.models.isEmpty()) agent.models = a.models(agent.backend) }
 
     fun setModel(agent: AgentState, model: String) = guard { a ->
@@ -596,4 +624,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() { events?.cancel(); statusJob?.cancel(); inputCh.close() }
+}
+
+/** Short label for a thinking-effort value ("" = the model's default). */
+fun effortLabel(e: String) = when (e) {
+    "" -> tr("預設", "Default"); "minimal" -> tr("最少", "Minimal"); "low" -> tr("低", "Low"); "medium" -> tr("中", "Medium")
+    "high" -> tr("高", "High"); "xhigh" -> tr("很高", "Extra high"); "max" -> tr("最高", "Max"); else -> e
 }

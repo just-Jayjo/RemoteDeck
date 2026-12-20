@@ -4,7 +4,9 @@
 
 Control your Windows PC and its AI coding tools from your Android phone or tablet, from anywhere.
 
-- **Chat with your AI tools**: continue OpenCode, Claude Code and Codex conversations running on your PC, answer their questions, approve tool use, switch models, rename and pin chats. Pins are shared between all your devices.
+- **Chat with your AI tools**: continue OpenCode, Claude Code and Codex conversations running on your PC, answer their questions, approve tool use, rename and pin chats. Pins are shared between all your devices.
+- **The + menu**: attach photos or any file, pick a skill or slash command (your own installed skills included), and set the model, thinking effort and mode (ask first, accept edits, plan) for each chat.
+- **Context usage**: see how full a chat's context is and compact it in one tap.
 - **Get notified**: leave the app while the AI works and get a notification when it replies or asks you something.
 - **Power**: hibernate the PC and wake it again (Wake-on-LAN), even away from home through an old phone left at home as a relay.
 - **Transfer**: clipboard both ways, send files to the PC, download files from it.
@@ -20,7 +22,7 @@ The phone reaches the PC only through [Tailscale](https://tailscale.com) (a free
 
 1. Install [Tailscale](https://tailscale.com/download) and sign in.
 2. Download `RemoteDeck-Windows.zip` from [Releases](../../releases), unzip it anywhere (for example `Documents\RemoteDeck`).
-3. Double-click `RemoteDeck.exe`. Allow the firewall prompt once (it only opens the port to Tailscale addresses).
+3. Double-click `RemoteDeck.exe`. If Windows shows "Windows protected your PC", click **More info → Run anyway** (the program is not code-signed yet). RemoteDeck then asks once for administrator permission to add its firewall rules (Tailscale addresses only).
 
 RemoteDeck shows a pairing QR code and then keeps running in the tray. It starts with Windows (you can turn that off in its window).
 
@@ -59,4 +61,6 @@ MIT. Fonts and icons: see `licenses/`.
 
 ## Troubleshooting
 
+- **"Windows protected your PC" / the app won't open:** RemoteDeck.exe is not code-signed, so SmartScreen warns about it. Click **More info → Run anyway**. If **Smart App Control** is on (Windows Security → App & browser control), it blocks unsigned programs with no override; you would have to turn it off (on many Windows versions it can't be turned back on without resetting Windows), so decide carefully.
+- **The phone can't reach the PC (firewall):** Open RemoteDeck again and answer **Yes** to the administrator prompt. It adds two rules named "RemoteDeck" and "RemoteDeck Node" and removes any block rule left for its node.exe (Windows makes one if you pressed Cancel on its own firewall prompt). Other antivirus firewalls (Norton, Kaspersky…) need you to allow RemoteDeck yourself.
 - **The phone keeps disconnecting / "relay offline":** Android battery saving can shut Tailscale down. Open Tailscale's App info → Battery and choose **Unrestricted** (the app has a button for this). Do the same on the relay phone.

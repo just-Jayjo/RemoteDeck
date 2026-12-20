@@ -173,7 +173,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
     }
     val models: @Composable () -> Unit = {
         if (s != null && s.models.isNotEmpty()) Panel(accent = Blue) {
-            SectionTitle(tr("本機模型", "Local models"), color = Blue, index = "05")
+            SectionTitle(tr("本機模型", "Local models"), color = Blue, index = "04")
             s.models.forEach { m ->
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     StatusDot(m.running)
@@ -210,28 +210,31 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             }
         }
     }
+    // Home wake relay: its own panel (user: keep it apart from the settings list).
+    val relayPanel: @Composable (Modifier) -> Unit = { m ->
+        Panel(m, accent = Lime) {
+            SectionTitle(tr("家中喚醒中繼", "Home wake relay"), color = Lime, index = "05")
+            Text(tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插著充電，在外面也能喚醒電腦。", "Leave an old phone at home on Wi-Fi with Tailscale on and charging, and you can wake the PC from anywhere."), color = Muted, style = MaterialTheme.typography.bodySmall)
+            SettingRow(tr("這台當中繼", "Use this phone as relay"), "", if (state.relayMode) Lime else Muted, action = if (state.relayMode) tr("已開啟", "On") else tr("關閉", "Off")) { state.toggleRelayMode(!state.relayMode) }
+            HorizontalDivider(color = Line)
+            SettingRow(tr("目前的中繼", "Current relay"), "", Muted, value2 = state.relay?.let { it.name.ifBlank { it.addr.substringBefore(':') } } ?: tr("還沒有", "None yet")) {}
+            if (state.relayMode) TailscaleBatteryHint()
+        }
+    }
     val footer: @Composable (Modifier) -> Unit = { m ->
         Panel(m, accent = Warn) {
-            SectionTitle(tr("設定", "Settings"), color = Warn, index = "04")
-            SettingRow(
-                tr("這台當家中喚醒中繼", "Use this phone as home wake relay"),
-                tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插著充電，外面就能喚醒電腦", "Leave an old phone at home on Wi-Fi with Tailscale on and charging, and you can wake the PC from anywhere"),
-                if (state.relayMode) Accent else Muted, action = if (state.relayMode) tr("已開啟", "On") else tr("關閉", "Off"),
-            ) { state.toggleRelayMode(!state.relayMode) }
-            if (state.relayMode) TailscaleBatteryHint()
-            Text(
-                state.relay?.let { tr("目前的中繼：${it.name.ifBlank { it.addr.substringBefore(':') }}", "Current relay: ${it.name.ifBlank { it.addr.substringBefore(':') }}") } ?: tr("還沒有中繼手機", "No relay phone yet"),
-                color = Muted, style = MaterialTheme.typography.labelSmall,
-            )
+            SectionTitle(tr("設定", "Settings"), color = Warn, index = "06")
             val ctx = LocalContext.current
-            SettingRow(tr("語言", "Language"), if (Lang.zh) "繁體中文" else "English", Accent, action = if (Lang.zh) "繁體中文" else "English") { Lang.set(ctx, !Lang.zh) }
+            val rows = mutableListOf<@Composable () -> Unit>()
+            rows += { SettingRow(tr("語言", "Language"), "", Accent, action = if (Lang.zh) "繁體中文" else "English") { Lang.set(ctx, !Lang.zh) } }
             // Which AI tools get a tab. A tool the PC does not have is always hidden.
             listOf("opencode" to "OpenCode", "codex" to "Codex", "claude" to "Claude").filter { it.first in state.backends }.forEach { (b, name) ->
                 val on = b !in state.hidden
-                SettingRow(tr("顯示 $name", "Show $name"), "", if (on) Accent else Muted, action = if (on) tr("顯示", "Shown") else tr("隱藏", "Hidden")) { state.setShown(b, !on) }
+                rows += { SettingRow(tr("顯示 $name", "Show $name"), "", if (on) Accent else Muted, action = if (on) tr("顯示", "Shown") else tr("隱藏", "Hidden")) { state.setShown(b, !on) } }
             }
-            SettingRow(tr("連線的電腦", "Connected PC"), s?.host ?: tr("已儲存", "Saved"), Violet, action = tr("更換", "Change")) { state.forget() }
-            Text("RemoteDeck v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium, color = Text1)
+            rows += { SettingRow(tr("連線的電腦", "Connected PC"), s?.host ?: tr("已儲存", "Saved"), Violet, action = tr("更換", "Change")) { state.forget() } }
+            rows += { SettingRow(tr("版本", "Version"), "", Muted, value2 = "v${BuildConfig.VERSION_NAME}") {} }
+            rows.forEachIndexed { i, r -> if (i > 0) HorizontalDivider(color = Line); r() }
         }
     }
 
@@ -242,13 +245,13 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 header()
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); models(); hardware(Modifier.weight(1f)) }
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); models(); hardware(Modifier); relayPanel(Modifier.weight(1f)) }
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { recent(); footer(Modifier.weight(1f)) }
                 }
             }
         } else {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                header(); wake(); pending(); actions(); recent(); hardware(Modifier); models(); footer(Modifier)
+                header(); wake(); pending(); actions(); recent(); hardware(Modifier); models(); relayPanel(Modifier); footer(Modifier)
             }
         }
     }
@@ -312,12 +315,14 @@ private fun LinkToggle(state: AppState) {
 }
 
 @Composable
-private fun SettingRow(label: String, value: String, color: Color, action: String? = null, onClick: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+// One line of a settings list: label (+ small note) on the left; a tappable action, or plain value2 text, on the right.
+private fun SettingRow(label: String, value: String, color: Color, action: String? = null, value2: String? = null, onClick: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
         Column(Modifier.weight(1f)) {
             Text(label, color = Text1)
-            if (action != null) Text(value, color = Muted, style = MaterialTheme.typography.labelSmall)
+            if (value.isNotBlank()) Text(value, color = Muted, style = MaterialTheme.typography.labelSmall)
         }
+        if (value2 != null) { Text(value2, color = Muted, style = MaterialTheme.typography.labelMedium); return@Row }
         Text(
             action ?: value, color = color, style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.clip(BtnShape).border(1.dp, hGrad(color, 0.85f), BtnShape)

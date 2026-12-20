@@ -84,8 +84,26 @@ fun linkify(text: String, ctx: Context, color: androidx.compose.ui.graphics.Colo
 
 // ---------- images in chat ----------
 
-/** An image picked on the phone, ready to send: base64 JPEG/PNG plus a small preview. */
-data class Attachment(val id: String, val mime: String, val base64: String, val preview: ImageBitmap)
+/** Something picked on the phone, ready to send. An image has a preview; any other file (PDF, zip…) has only a name. */
+data class Attachment(val id: String, val mime: String, val base64: String, val preview: ImageBitmap?, val name: String = "")
+
+/** Reads any picked file as-is (up to 20 MB). Returns null and the reason when it can't. */
+suspend fun loadFileAttachment(ctx: Context, uri: Uri): Pair<Attachment?, String?> = withContext(Dispatchers.IO) {
+    runCatching {
+        var name = "file"; var size = -1L
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME).takeIf { it >= 0 }?.let { name = c.getString(it) ?: name }
+                c.getColumnIndex(android.provider.OpenableColumns.SIZE).takeIf { it >= 0 }?.let { if (!c.isNull(it)) size = c.getLong(it) }
+            }
+        }
+        if (size > 20L * 1024 * 1024) return@runCatching null to tr("「$name」超過 20 MB", "\"$name\" is over 20 MB")
+        val bytes = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        if (bytes.size > 20 * 1024 * 1024) return@runCatching null to tr("「$name」超過 20 MB", "\"$name\" is over 20 MB")
+        Attachment("file-" + System.nanoTime(), ctx.contentResolver.getType(uri) ?: "application/octet-stream",
+            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP), null, name) to null
+    }.getOrElse { null to (it.message ?: tr("讀不到檔案", "Could not read the file")) }
+}
 
 /** Reads a picked image, shrinks it to at most 1600 px on the long side and encodes it as JPEG (about 200–500 KB). */
 suspend fun loadAttachment(ctx: Context, uri: Uri): Attachment? = withContext(Dispatchers.IO) {

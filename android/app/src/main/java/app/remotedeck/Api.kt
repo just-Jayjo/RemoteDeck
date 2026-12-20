@@ -154,7 +154,9 @@ class Api(val host: String, private val token: String) {
 
     suspend fun prompt(backend: String, sid: String, text: String, images: List<Attachment> = emptyList()) {
         val b = JSONObject().put("text", text)
-        if (images.isNotEmpty()) b.put("images", JSONArray().apply { images.forEach { put(JSONObject().put("mime", it.mime).put("data", it.base64)) } })
+        val (pics, files) = images.partition { it.preview != null }
+        if (pics.isNotEmpty()) b.put("images", JSONArray().apply { pics.forEach { put(JSONObject().put("mime", it.mime).put("data", it.base64)) } })
+        if (files.isNotEmpty()) b.put("files", JSONArray().apply { files.forEach { put(JSONObject().put("name", it.name).put("mime", it.mime).put("data", it.base64)) } })
         call("/api/agents/$backend/sessions/$sid/prompt", b)
     }
     /** Image bytes: a PC path goes through the server (/api/image), an http(s) URL is fetched directly. */
@@ -167,6 +169,22 @@ class Api(val host: String, private val token: String) {
     suspend fun rename(backend: String, sid: String, title: String) { call("/api/agents/$backend/sessions/$sid/title", JSONObject().put("title", title)) }
     suspend fun interrupt(backend: String, sid: String) { call("/api/agents/$backend/sessions/$sid/interrupt", JSONObject()) }
     suspend fun setModel(backend: String, sid: String, model: String) { call("/api/agents/$backend/sessions/$sid/model", JSONObject().put("model", model)) }
+
+    suspend fun context(backend: String, sid: String): ContextUse =
+        JSONObject(call("/api/agents/$backend/sessions/$sid/context")).let { ContextUse(it.optLong("used"), if (it.isNull("max")) null else it.optLong("max").takeIf { m -> m > 0 }) }
+    suspend fun options(backend: String, sid: String): AgentOptions = JSONObject(call("/api/agents/$backend/sessions/$sid/options")).let { o ->
+        AgentOptions(
+            o.optJSONArray("efforts")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(), o.str("effort"),
+            o.optJSONArray("modes")?.objects()?.map { AgentMode(it.str("id"), it.str("name"), it.str("description")) } ?: emptyList(), o.str("mode"),
+        )
+    }
+    suspend fun setOptions(backend: String, sid: String, effort: String? = null, mode: String? = null) {
+        val b = JSONObject(); if (effort != null) b.put("effort", effort); if (mode != null) b.put("mode", mode)
+        call("/api/agents/$backend/sessions/$sid/options", b)
+    }
+    suspend fun commands(backend: String, cwd: String): List<AgentCommand> =
+        JSONArray(call("/api/agents/$backend/commands?cwd=" + java.net.URLEncoder.encode(cwd, "UTF-8"))).objects()
+            .map { AgentCommand(it.str("name"), it.str("description"), it.str("kind"), it.str("insert")) }
 
     suspend fun models(backend: String): List<AgentModel> =
         JSONArray(call("/api/agents/$backend/models")).objects().map { AgentModel(it.str("id"), it.str("name"), it.optBoolean("common", true)) }
@@ -272,3 +290,10 @@ fun explainConnectError(e: Throwable?): String {
         else -> tr("連不上：$m", "Can't connect: $m")
     }
 }
+
+/** Tokens the open chat uses now; max is null when the PC can't tell. */
+data class ContextUse(val used: Long, val max: Long?)
+data class AgentMode(val id: String, val name: String, val description: String)
+data class AgentOptions(val efforts: List<String>, val effort: String, val modes: List<AgentMode>, val mode: String)
+/** A slash command or skill; insert = what goes into the message box. */
+data class AgentCommand(val name: String, val description: String, val kind: String, val insert: String)

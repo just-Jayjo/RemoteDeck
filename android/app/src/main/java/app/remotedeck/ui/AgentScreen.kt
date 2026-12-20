@@ -116,7 +116,15 @@ private fun SessionList(state: AppState, agent: AgentState, title: String, modif
             IconButton(onClick = { searching = !searching; if (!searching) query = "" }) { Glyph(if (searching) R.drawable.ic_x else R.drawable.ic_search, tint = if (searching) ac else Muted) }
             // Tablet only: fold the list away (the same button at the chat's top-left brings it back).
             IconButton(onClick = { state.refreshSessions(agent) }) { Glyph(R.drawable.ic_refresh, tint = Muted) }
-            PrimaryButton(tr("新對話", "New chat"), onClick = onNew, icon = R.drawable.ic_plus, colors = listOf(ac), framed = true, compact = true)
+            // One border, light tint inside, nothing else (user: the framed neon version had too many layers).
+            Row(
+                Modifier.clip(ChamferS).background(ac.copy(alpha = 0.12f)).border(1.5.dp, ac, ChamferS).clickable(onClick = onNew).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Glyph(R.drawable.ic_plus, tint = ac, size = 16)
+                Spacer(Modifier.width(5.dp))
+                Text(tr("新對話", "New chat"), color = ac, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            }
             Spacer(Modifier.width(6.dp))
         }
         if (searching) {
@@ -181,13 +189,22 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(6),
     ) { uris -> scope.launch { attached = (attached + uris.mapNotNull { loadAttachment(ctx, it) }).take(6) } }
+    // Any file (PDF, Word, zip…): sent as-is, the AI opens it on the PC.
+    val filePicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> scope.launch {
+        val got = uris.map { loadFileAttachment(ctx, it) }
+        attached = (attached + got.mapNotNull { it.first }).take(6)
+        got.firstNotNullOfOrNull { it.second }?.let { state.message = it }
+    } }
+    var plusOpen by remember { mutableStateOf(false) }
+    var skillsOpen by remember { mutableStateOf(false) }
     val canSend = (input.isNotBlank() || attached.isNotEmpty()) && !agent.sending
     fun doSend() {
         if (!canSend) return
         state.send(agent, input.trim(), attached) { t, imgs -> if (input.isBlank()) input = t; if (attached.isEmpty()) attached = imgs }
         input = ""; attached = emptyList()
     }
-    var modelMenu by remember { mutableStateOf(false) }
     val count = agent.messages.size + agent.pending.size
     LaunchedEffect(count) { if (count > 0) listState.animateScrollToItem(count - 1) }
     LaunchedEffect(agent.currentId) { state.followChat(agent) }
@@ -205,24 +222,7 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
                 Text(session?.title ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, color = Text1)
                 Text(session?.cwd ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis, color = Muted, style = MaterialTheme.typography.labelSmall)
             }
-            Box {
-                Text(
-                    session?.model?.substringAfterLast('/')?.ifBlank { null } ?: tr("選模型", "Choose model"), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium, color = agentColor(agent.backend),
-                    modifier = Modifier.widthIn(max = 150.dp).border(1.dp, agentColor(agent.backend).copy(alpha = 0.5f), ChamferS).clickable { state.loadModels(agent); modelMenu = true }.padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-                DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }, modifier = Modifier.heightIn(max = 420.dp)) {
-                    if (agent.models.isEmpty()) DropdownMenuItem(text = { Text(tr("載入中…", "Loading…")) }, onClick = {})
-                    // Common models first; everything else under "More models" (nothing is left out).
-                    val (common, more) = agent.models.partition { it.common }
-                    common.forEach { m -> DropdownMenuItem(text = { Text(m.name) }, onClick = { modelMenu = false; state.setModel(agent, m.id) }) }
-                    if (more.isNotEmpty()) {
-                        if (common.isNotEmpty()) HorizontalDivider(color = Line)
-                        Text(tr("更多模型", "More models"), color = Muted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                        more.forEach { m -> DropdownMenuItem(text = { Text(m.name, color = Muted) }, onClick = { modelMenu = false; state.setModel(agent, m.id) }) }
-                    }
-                }
-            }
+            UsageChip(state, agent)
         }
         HorizontalDivider(color = Line)
         if (agent.loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent, trackColor = Line)
@@ -239,8 +239,12 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
         if (attached.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(8.dp, 6.dp, 8.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             attached.forEach { a ->
                 Box {
-                    androidx.compose.foundation.Image(a.preview, tr("要傳的圖片", "Images to send"), contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    if (a.preview != null) androidx.compose.foundation.Image(a.preview, tr("要傳的圖片", "Images to send"), contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                         modifier = Modifier.size(64.dp).clip(ChamferS).border(1.dp, Line, ChamferS))
+                    else Column(Modifier.size(width = 120.dp, height = 64.dp).clip(ChamferS).border(1.dp, Line, ChamferS).background(PanelHi).padding(8.dp)) {
+                        Glyph(R.drawable.ic_file, tint = agentColor(agent.backend), size = 18)
+                        Text(a.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = Text1)
+                    }
                     Box(Modifier.align(Alignment.TopEnd).size(22.dp).background(Ink.copy(alpha = 0.8f), DotShape).clickable { attached = attached - a }, contentAlignment = Alignment.Center) {
                         Glyph(R.drawable.ic_x, tint = Text1, size = 14)
                     }
@@ -248,8 +252,8 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
             }
         }
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom) {
-            IconButton(onClick = { picker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.size(56.dp)) {
-                Glyph(R.drawable.ic_image, tint = agentColor(agent.backend), size = 24)
+            IconButton(onClick = { state.loadOptions(agent); state.loadModels(agent); plusOpen = true }, modifier = Modifier.size(48.dp)) {
+                Glyph(R.drawable.ic_plus, tint = agentColor(agent.backend), size = 26)
             }
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
@@ -273,7 +277,7 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
                 var askStop by remember { mutableStateOf(false) }
                 var lastTap by remember { mutableStateOf(0L) }
                 var tapJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-                GhostButton(tr("停止", "Stop"), icon = R.drawable.ic_stop, color = Danger, modifier = Modifier.height(56.dp), onClick = {
+                GhostButton(tr("停止", "Stop"), icon = R.drawable.ic_stop, color = Danger, modifier = Modifier.height(48.dp), onClick = {
                     val now = System.currentTimeMillis()
                     if (now - lastTap < 400) { tapJob?.cancel(); askStop = false; lastTap = 0L; state.interrupt(agent) }
                     else { lastTap = now; tapJob = scope.launch { kotlinx.coroutines.delay(400); askStop = true } }
@@ -286,8 +290,179 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
                     dismissButton = { TextButton(onClick = { askStop = false }) { Text(tr("取消", "Cancel"), color = Muted) } },
                 )
             } else {
-                PrimaryButton(tr("送出", "Send"), onClick = { doSend() },
-                    enabled = canSend, icon = R.drawable.ic_send, modifier = Modifier.height(56.dp))
+                // Small square send key (user: the old one took too much room on a phone).
+                val sc = agentColor(agent.backend)
+                Box(
+                    Modifier.size(48.dp).clip(ChamferM).background(if (canSend) sc else PanelHi).border(1.dp, if (canSend) sc else Line, ChamferM)
+                        .clickable(enabled = canSend) { doSend() },
+                    contentAlignment = Alignment.Center,
+                ) { Glyph(R.drawable.ic_send, tint = if (canSend) Ink else Muted, size = 20) }
+            }
+        }
+    }
+    if (plusOpen) PlusSheet(state, agent, onDismiss = { plusOpen = false },
+        onPhoto = { plusOpen = false; picker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        onFile = { plusOpen = false; filePicker.launch(arrayOf("*/*")) },
+        onSkills = { plusOpen = false; state.loadCommands(agent); skillsOpen = true })
+    if (skillsOpen) SkillsSheet(state, agent, onDismiss = { skillsOpen = false }) { cmd -> skillsOpen = false; input = cmd.insert + input }
+}
+
+private fun tokensShort(n: Long) = when { n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1e6); n >= 1000 -> "${n / 1000}k"; else -> "$n" }
+
+/** Top-right: how full this chat's context is; tap for details and Compact. */
+@Composable
+private fun UsageChip(state: AppState, agent: AgentState) {
+    val session = agent.current ?: return
+    val ac = agentColor(agent.backend)
+    LaunchedEffect(agent.currentId, session.busy) { state.loadContext(agent) }
+    val c = agent.context
+    val pct = c?.max?.let { ((c.used * 100) / it).toInt().coerceIn(0, 100) }
+    val color = when { pct == null -> ac; pct >= 85 -> Danger; pct >= 65 -> Warn; else -> ac }
+    var open by remember { mutableStateOf(false) }
+    Row(
+        Modifier.border(1.dp, color.copy(alpha = 0.5f), ChamferS).clickable { state.loadContext(agent); open = true }.padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Ring only when the limit is known; an empty ring looked like a loading spinner.
+        if (pct != null) {
+            androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
+                val st = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx())
+                drawArc(Line, 0f, 360f, false, style = st)
+                drawArc(color, -90f, 360f * (pct / 100f), false, style = st)
+            }
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(pct?.let { "$it%" } ?: c?.takeIf { it.used > 0 }?.let { tokensShort(it.used) } ?: "—", style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold)
+    }
+    if (open) AlertDialog(
+        onDismissRequest = { open = false }, containerColor = PanelHi, shape = ChamferL,
+        title = { Text(tr("上下文用量", "Context usage")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (pct != null) LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(ChamferS), color = color, trackColor = Line)
+                Text(
+                    if (c == null) tr("讀取中…", "Loading…")
+                    else if (c.max != null) tr("已用 ${"%,d".format(c.used)} / ${"%,d".format(c.max)} tokens（$pct%）", "${"%,d".format(c.used)} of ${"%,d".format(c.max)} tokens used ($pct%)")
+                    else if (c.used > 0) tr("已用約 ${"%,d".format(c.used)} tokens（這台電腦查不到上限）", "About ${"%,d".format(c.used)} tokens used (limit unknown)")
+                    else tr("還沒有資料，送出訊息後再看。", "No data yet. Check again after a message."),
+                    color = Text1,
+                )
+                Text(tr("上下文快滿時 AI 會變慢、忘記前面的內容。按「壓縮」會把前面的對話整理成摘要，可以接著聊，但細節會少一些。",
+                    "When the context fills up, the AI slows down and forgets earlier parts. Compact summarises the earlier chat so you can keep going, with fewer details."), color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            val ok = !agent.sending && session.busy != true
+            Text(tr("壓縮", "Compact"), color = if (ok) ac else Muted, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(ChamferS).background(if (ok) ac.copy(alpha = 0.12f) else Color.Transparent).border(1.5.dp, if (ok) ac else Line, ChamferS)
+                    .clickable(enabled = ok) { open = false; state.send(agent, "/compact") }.padding(horizontal = 16.dp, vertical = 10.dp))
+        },
+        dismissButton = { TextButton(onClick = { open = false }) { Text(tr("關閉", "Close"), color = Muted) } },
+    )
+}
+
+@Composable
+private fun SheetLabel(text: String) = Text(text, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+
+@Composable
+private fun Choice(text: String, selected: Boolean, color: Color, onClick: () -> Unit) {
+    Text(text, maxLines = 1, style = MaterialTheme.typography.labelLarge, color = if (selected) Ink else Text1, fontWeight = if (selected) FontWeight.SemiBold else null,
+        modifier = Modifier.clip(ChamferS).background(if (selected) color else Color.Transparent).border(1.dp, if (selected) color else Line, ChamferS)
+            .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 8.dp))
+}
+
+@Composable
+private fun SheetTile(text: String, icon: Int, color: Color, modifier: Modifier, onClick: () -> Unit) {
+    Column(modifier.clip(ChamferM).border(1.dp, Line, ChamferM).clickable(onClick = onClick).padding(vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Glyph(icon, tint = color, size = 24)
+        Spacer(Modifier.height(6.dp))
+        Text(text, style = MaterialTheme.typography.labelLarge, color = Text1, maxLines = 1)
+    }
+}
+
+/** The + menu: attach a photo or file, pick a skill, and set model, thinking effort and mode for this chat. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun PlusSheet(state: AppState, agent: AgentState, onDismiss: () -> Unit, onPhoto: () -> Unit, onFile: () -> Unit, onSkills: () -> Unit) {
+    val ac = agentColor(agent.backend)
+    val session = agent.current
+    var modelsOpen by remember { mutableStateOf(false) }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel, shape = ChamferL) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SheetTile(tr("照片", "Photo"), R.drawable.ic_image, ac, Modifier.weight(1f), onPhoto)
+                SheetTile(tr("檔案", "File"), R.drawable.ic_file, ac, Modifier.weight(1f), onFile)
+                SheetTile(tr("技能", "Skills"), R.drawable.ic_zap, ac, Modifier.weight(1f), onSkills)
+            }
+            SheetLabel(tr("模型", "Model"))
+            Row(Modifier.fillMaxWidth().clip(ChamferS).border(1.dp, Line, ChamferS).clickable { modelsOpen = !modelsOpen }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                val cur = session?.model?.ifBlank { null }
+                Text(cur?.let { id -> agent.models.firstOrNull { it.id == id }?.name ?: id.substringAfterLast('/') } ?: agent.models.firstOrNull { it.id == "default" }?.name ?: tr("預設", "Default"), color = Text1, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (modelsOpen) "▲" else "▼", color = Muted)
+            }
+            if (modelsOpen) {
+                if (agent.models.isEmpty()) Text(tr("載入中…", "Loading…"), color = Muted, modifier = Modifier.padding(12.dp))
+                val (common, more) = agent.models.partition { it.common }
+                (common + more).forEach { m ->
+                    Text(m.name, color = if (m.common) Text1 else Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().clickable { modelsOpen = false; state.setModel(agent, m.id) }.padding(horizontal = 12.dp, vertical = 10.dp))
+                }
+            }
+            val o = agent.options
+            if (o == null) Text(tr("載入中…", "Loading…"), color = Muted, modifier = Modifier.padding(top = 14.dp))
+            if (o != null && o.efforts.isNotEmpty()) {
+                SheetLabel(tr("思考強度", "Thinking effort"))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (listOf("") + o.efforts).forEach { e -> Choice(effortLabel(e), o.effort == e, ac) { state.setEffort(agent, e) } }
+                }
+            }
+            if (o != null && o.modes.isNotEmpty()) {
+                SheetLabel(tr("模式", "Mode"))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    o.modes.forEach { m ->
+                        val sel = o.mode == m.id
+                        Row(Modifier.fillMaxWidth().clip(ChamferS).border(1.dp, if (sel) ac else Line, ChamferS).background(if (sel) ac.copy(alpha = 0.12f) else Color.Transparent)
+                            .clickable { state.setMode(agent, m) }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(m.name, color = if (sel) ac else Text1, fontWeight = FontWeight.SemiBold)
+                                if (m.description.isNotBlank()) Text(m.description, color = Muted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Skills and slash commands this AI tool has on the PC (the user's own included); tap one to put it in the message box. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SkillsSheet(state: AppState, agent: AgentState, onDismiss: () -> Unit, onPick: (AgentCommand) -> Unit) {
+    val ac = agentColor(agent.backend)
+    var q by remember { mutableStateOf("") }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel, shape = ChamferL) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = 560.dp)) {
+            OutlinedTextField(q, { q = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = ChamferM, colors = deckFieldColors(),
+                placeholder = { Text(tr("搜尋技能或指令", "Search skills and commands"), color = Muted) }, leadingIcon = { Glyph(R.drawable.ic_search, tint = Muted, size = 18) })
+            val list = agent.commands
+            if (list == null) Text(tr("讀取中…（第一次要幾秒）", "Loading… (a few seconds the first time)"), color = Muted, modifier = Modifier.padding(vertical = 16.dp))
+            else {
+                val shown = list.filter { q.isBlank() || it.name.contains(q, true) || it.description.contains(q, true) }
+                if (shown.isEmpty()) Text(tr("沒有符合的項目", "Nothing matches"), color = Muted, modifier = Modifier.padding(vertical = 16.dp))
+                LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+                    items(shown, key = { it.kind + it.name }) { c ->
+                        Column(Modifier.fillMaxWidth().clickable { onPick(c) }.padding(vertical = 10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(c.insert.trim(), color = ac, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (c.kind == "skill") tr("技能", "skill") else tr("指令", "command"), color = Muted, style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (c.description.isNotBlank()) Text(c.description, color = Muted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        HorizontalDivider(color = Line)
+                    }
+                }
             }
         }
     }

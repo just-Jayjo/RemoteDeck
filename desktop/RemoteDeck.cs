@@ -118,7 +118,6 @@ class MainForm : Form {
         poll.Interval = 3000; poll.Tick += delegate { Reload(); }; poll.Start();
         if (serverDir == null) { status.Text = L.T("Server files not found next to RemoteDeck.exe."); status.ForeColor = Pink; return; }
         EnsureFirewall();
-        StartServer();
     }
 
     protected override void SetVisibleCore(bool value) {
@@ -313,20 +312,65 @@ class MainForm : Form {
             p.WaitForExit();
         } catch { } // the user said no to the admin prompt
     }
+    // Two inbound rules, Tailscale addresses only:
+    //  "RemoteDeck"      = the port (survives moving the folder)
+    //  "RemoteDeck Node" = the node.exe we run, so Windows never shows its own "allow node.exe?" prompt.
+    // If someone pressed Cancel on that prompt earlier, Windows left a Block rule for node.exe;
+    // Block beats Allow, so those are removed too. Checking takes a few seconds, so it runs off the UI thread.
+    string NodeFullPath() {
+        if (Path.IsPathRooted(nodeExe)) return Path.GetFullPath(nodeExe);
+        foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')) {
+            try { var f = Path.Combine(d.Trim(), "node.exe"); if (File.Exists(f)) return f; } catch { }
+        }
+        return null;
+    }
+    static string Ps(string script) {
+        return "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+    }
+    static string RunOut(string cmdline) {
+        try {
+            var p = Process.Start(new ProcessStartInfo("cmd.exe", "/c " + cmdline) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+            var o = p.StandardOutput.ReadToEnd(); p.WaitForExit(); return o.Trim();
+        } catch { return ""; }
+    }
     void EnsureFirewall() {
-        if (Run("netsh", "advfirewall firewall show rule name=RemoteDeck") == 0) return;
         ReadPort();
-        MessageBox.Show(L.T("RemoteDeck needs a firewall rule so your phone can reach this PC through Tailscale (Tailscale addresses only). Windows will ask for permission once."),
-            "RemoteDeck", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        // Allow only Tailscale addresses (100.64.0.0/10) to this port.
-        RunAdmin("netsh advfirewall firewall add rule name=RemoteDeck dir=in action=allow protocol=TCP localport=" + port + " remoteip=100.64.0.0/10 profile=any");
+        var node = (NodeFullPath() ?? "").Replace("'", "''");
+        var check = "$n='" + node + "';$ok=$true;" +
+            "if(-not (Get-NetFirewallRule -DisplayName 'RemoteDeck' -EA 0)){$ok=$false};" +
+            "if($n){$r=Get-NetFirewallRule -DisplayName 'RemoteDeck Node' -EA 0;" +
+            " if(-not $r -or (($r|Get-NetFirewallApplicationFilter).Program -ne $n)){$ok=$false};" +
+            " if(Get-NetFirewallApplicationFilter -Program $n -EA 0|Get-NetFirewallRule|?{$_.Direction -eq 'Inbound' -and $_.Action -eq 'Block'}){$ok=$false}};" +
+            "if($ok){'ok'}else{'fix'}";
+        var fix = "$n='" + node + "';$a='100.64.0.0/10','fd7a:115c:a1e0::/48';" +
+            "Remove-NetFirewallRule -DisplayName 'RemoteDeck','RemoteDeck Node' -EA 0;" +
+            "New-NetFirewallRule -DisplayName 'RemoteDeck' -Direction Inbound -Action Allow -Protocol TCP -LocalPort " + port + " -RemoteAddress $a -Profile Any|Out-Null;" +
+            "if($n){Get-NetFirewallApplicationFilter -Program $n -EA 0|Get-NetFirewallRule|?{$_.Direction -eq 'Inbound' -and $_.Action -eq 'Block'}|Remove-NetFirewallRule;" +
+            " New-NetFirewallRule -DisplayName 'RemoteDeck Node' -Direction Inbound -Action Allow -Program $n -Protocol TCP -LocalPort " + port + " -RemoteAddress $a -Profile Any|Out-Null}";
+        // Rule already there: start at once and re-check in the background.
+        // First run: set the rules up before node.exe starts listening, so Windows' own prompt never appears.
+        bool have = Run("netsh", "advfirewall firewall show rule name=\"RemoteDeck Node\"") == 0;
+        if (have) StartServer();
+        ThreadPool.QueueUserWorkItem(delegate {
+            Action start = delegate { if (!have) try { BeginInvoke((Action)StartServer); } catch { } };
+            if (RunOut(Ps(check)) == "ok") { start(); return; }
+            try {
+                Invoke((Action)delegate {
+                    // Topmost: at Windows start-up the main window is hidden and the box would hide behind other windows.
+                    MessageBox.Show(L.T("RemoteDeck needs a firewall rule so your phone can reach this PC through Tailscale (Tailscale addresses only). Windows will ask for permission once."),
+                        "RemoteDeck", MessageBoxButtons.OK, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, MessageBoxOptions.DefaultDesktopOnly);
+                });
+            } catch { start(); return; }
+            RunAdmin(Ps(fix));
+            start();
+        });
     }
     void Uninstall() {
         if (MessageBox.Show(L.T("Uninstall RemoteDeck? This removes auto-start and the firewall rule and quits. Delete the folder yourself afterwards."),
             "RemoteDeck", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         SetAutoStart(false);
         Registry.CurrentUser.DeleteSubKeyTree(AppKey, false);
-        RunAdmin("netsh advfirewall firewall delete rule name=RemoteDeck");
+        RunAdmin(Ps("Remove-NetFirewallRule -DisplayName 'RemoteDeck','RemoteDeck Node' -EA 0"));
         Quit();
     }
     void Quit() {
