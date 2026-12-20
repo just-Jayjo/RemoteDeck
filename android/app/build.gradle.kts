@@ -20,8 +20,8 @@ android {
         applicationId = "app.remotedeck"
         minSdk = 26
         targetSdk = 34
-        versionCode = 46
-        versionName = "1.0.4"
+        versionCode = 47
+        versionName = "1.0.5"
     }
 
     signingConfigs {

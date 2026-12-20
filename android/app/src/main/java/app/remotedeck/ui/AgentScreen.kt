@@ -309,46 +309,88 @@ private fun ChatView(state: AppState, agent: AgentState, showBack: Boolean, list
 
 private fun tokensShort(n: Long) = when { n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1e6); n >= 1000 -> "${n / 1000}k"; else -> "$n" }
 
-/** Top-right: how full this chat's context is; tap for details and Compact. */
+private fun pctColor(p: Int?, base: Color) = when { p == null -> base; p >= 85 -> Danger; p >= 65 -> Warn; else -> base }
+
+@Composable
+private fun Ring(pct: Int?, color: Color, size: Int = 14) {
+    androidx.compose.foundation.Canvas(Modifier.size(size.dp)) {
+        val st = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx())
+        drawArc(Line, 0f, 360f, false, style = st)
+        if (pct != null) drawArc(color, -90f, 360f * (pct / 100f), false, style = st)
+    }
+}
+
+@Composable
+private fun UsageBar(label: String, pct: Int?, detail: String, color: Color) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = Text1, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            Text(pct?.let { "$it%" } ?: "—", color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+        }
+        LinearProgressIndicator(progress = { (pct ?: 0) / 100f }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(ChamferS), color = color, trackColor = Line, drawStopIndicator = {})
+        if (detail.isNotBlank()) Text(detail, color = Muted, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+private val resetFmt = SimpleDateFormat("M/d HH:mm", Locale.TAIWAN)
+
+/**
+ * Top-right of a chat. Takes turns every few seconds between the chat's length (tokens, k/M, ring = share of
+ * the limit) and the plan quota (percent of the fullest window). Tap for both as bars, plus Compact.
+ */
 @Composable
 private fun UsageChip(state: AppState, agent: AgentState) {
     val session = agent.current ?: return
     val ac = agentColor(agent.backend)
-    LaunchedEffect(agent.currentId, session.busy) { state.loadContext(agent) }
+    LaunchedEffect(agent.currentId, session.busy) { state.loadContext(agent); state.loadLimits(agent) }
     val c = agent.context
-    val pct = c?.max?.let { ((c.used * 100) / it).toInt().coerceIn(0, 100) }
-    val color = when { pct == null -> ac; pct >= 85 -> Danger; pct >= 65 -> Warn; else -> ac }
+    val ctxPct = c?.max?.let { ((c.used * 100) / it).toInt().coerceIn(0, 100) }
+    val top = agent.limits?.maxByOrNull { it.percent }
+    var showQuota by remember { mutableStateOf(false) }
+    LaunchedEffect(top != null) { showQuota = false; while (top != null) { kotlinx.coroutines.delay(4000); showQuota = !showQuota } }
+    val quota = showQuota && top != null
+    val pct = if (quota) top!!.percent else ctxPct
+    val color = pctColor(pct, ac)
     var open by remember { mutableStateOf(false) }
     Row(
-        Modifier.border(1.dp, color.copy(alpha = 0.5f), ChamferS).clickable { state.loadContext(agent); open = true }.padding(horizontal = 10.dp, vertical = 8.dp),
+        Modifier.border(1.dp, color.copy(alpha = 0.5f), ChamferS).clickable { state.loadContext(agent); state.loadLimits(agent); open = true }.padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Ring only when the limit is known; an empty ring looked like a loading spinner.
-        if (pct != null) {
-            androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
-                val st = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx())
-                drawArc(Line, 0f, 360f, false, style = st)
-                drawArc(color, -90f, 360f * (pct / 100f), false, style = st)
-            }
-            Spacer(Modifier.width(6.dp))
+        Ring(pct, color)
+        Spacer(Modifier.width(6.dp))
+        androidx.compose.animation.AnimatedContent(quota, label = "usage") { q ->
+            Text(
+                if (q) "${top!!.percent}%" else c?.takeIf { it.used > 0 }?.let { tokensShort(it.used) } ?: "—",
+                style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold,
+            )
         }
-        Text(pct?.let { "$it%" } ?: c?.takeIf { it.used > 0 }?.let { tokensShort(it.used) } ?: "—", style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold)
     }
     if (open) AlertDialog(
         onDismissRequest = { open = false }, containerColor = PanelHi, shape = ChamferL,
-        title = { Text(tr("上下文用量", "Context usage")) },
+        title = { Text(tr("用量", "Usage")) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (pct != null) LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(ChamferS), color = color, trackColor = Line)
-                Text(
-                    if (c == null) tr("讀取中…", "Loading…")
-                    else if (c.max != null) tr("已用 ${"%,d".format(c.used)} / ${"%,d".format(c.max)} tokens（$pct%）", "${"%,d".format(c.used)} of ${"%,d".format(c.max)} tokens used ($pct%)")
-                    else if (c.used > 0) tr("已用約 ${"%,d".format(c.used)} tokens（這台電腦查不到上限）", "About ${"%,d".format(c.used)} tokens used (limit unknown)")
-                    else tr("還沒有資料，送出訊息後再看。", "No data yet. Check again after a message."),
-                    color = Text1,
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                UsageBar(
+                    tr("對話長度", "Chat length"), ctxPct,
+                    when {
+                        c == null -> tr("讀取中…", "Loading…")
+                        c.max != null -> "${"%,d".format(c.used)} / ${"%,d".format(c.max)} tokens"
+                        c.used > 0 -> tr("約 ${"%,d".format(c.used)} tokens（查不到上限）", "About ${"%,d".format(c.used)} tokens (limit unknown)")
+                        else -> tr("還沒有資料", "No data yet")
+                    },
+                    pctColor(ctxPct, ac),
                 )
-                Text(tr("上下文快滿時 AI 會變慢、忘記前面的內容。按「壓縮」會把前面的對話整理成摘要，可以接著聊，但細節會少一些。",
-                    "When the context fills up, the AI slows down and forgets earlier parts. Compact summarises the earlier chat so you can keep going, with fewer details."), color = Muted, style = MaterialTheme.typography.bodySmall)
+                val lim = agent.limits
+                when {
+                    lim == null -> Text(tr("額度讀取中…", "Loading quota…"), color = Muted, style = MaterialTheme.typography.bodySmall)
+                    lim.isEmpty() -> Text(tr("這個工具沒有額度資料（例如用自己的 API 或本機模型）。", "No quota info for this tool (for example your own API key or a local model)."), color = Muted, style = MaterialTheme.typography.bodySmall)
+                    else -> lim.forEach { l ->
+                        UsageBar(tr("額度 · ${l.name}", "Quota · ${l.name}"), l.percent,
+                            l.resetsAt?.let { tr("${resetFmt.format(Date(it))} 重置", "Resets ${resetFmt.format(Date(it))}") } ?: "", pctColor(l.percent, ac))
+                    }
+                }
+                Text(tr("對話太長時 AI 會變慢、忘記前面的內容。「壓縮」會把前面的對話整理成摘要，可以接著聊，但細節會少一些。",
+                    "Long chats make the AI slower and forgetful. Compact summarises the earlier chat so you can keep going, with fewer details."), color = Muted, style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
@@ -397,12 +439,19 @@ private fun PlusSheet(state: AppState, agent: AgentState, onDismiss: () -> Unit,
             SheetLabel(tr("模型", "Model"))
             Row(Modifier.fillMaxWidth().clip(ChamferS).border(1.dp, Line, ChamferS).clickable { modelsOpen = !modelsOpen }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 val cur = session?.model?.ifBlank { null }
-                Text(cur?.let { id -> agent.models.firstOrNull { it.id == id }?.name ?: id.substringAfterLast('/') } ?: agent.models.firstOrNull { it.id == "default" }?.name ?: tr("預設", "Default"), color = Text1, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val same = agent.options?.lastModel?.ifBlank { null }
+                Text(cur?.let { id -> agent.models.firstOrNull { it.id == id }?.name ?: id.substringAfterLast('/') }
+                    ?: same?.let { tr("與原對話相同（$it）", "Same as this chat ($it)") }
+                    ?: agent.models.firstOrNull { it.id == "default" }?.name ?: tr("預設", "Default"), color = Text1, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (modelsOpen) "▲" else "▼", color = Muted)
             }
             if (modelsOpen) {
                 if (agent.models.isEmpty()) Text(tr("載入中…", "Loading…"), color = Muted, modifier = Modifier.padding(12.dp))
                 val (common, more) = agent.models.partition { it.common }
+                agent.options?.lastModel?.ifBlank { null }?.let { same ->
+                    Text(tr("與原對話相同（$same）", "Same as this chat ($same)"), color = Text1, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().clickable { modelsOpen = false; state.setModel(agent, "") }.padding(horizontal = 12.dp, vertical = 10.dp))
+                }
                 (common + more).forEach { m ->
                     Text(m.name, color = if (m.common) Text1 else Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().clickable { modelsOpen = false; state.setModel(agent, m.id) }.padding(horizontal = 12.dp, vertical = 10.dp))

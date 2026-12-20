@@ -361,6 +361,24 @@ function setRelay(addr, name) {
   return { ok: true };
 }
 
+// New-version check: the PC asks GitHub once a day (the phone never does, so it stays off the network).
+// Set "updateCheck": false in config.json to turn it off.
+const RELEASES = 'https://api.github.com/repos/just-Jayjo/RemoteDeck/releases/latest';
+let latest = null;
+async function checkLatest() {
+  if (CFG.updateCheck === false) return;
+  try {
+    const r = await fetch(RELEASES, { headers: { 'User-Agent': 'RemoteDeck', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
+    if (!r.ok) return;
+    const j = await r.json();
+    const apk = (j.assets || []).find((a) => /\.apk$/i.test(a.name));
+    const zip = (j.assets || []).find((a) => /windows.*\.zip$/i.test(a.name));
+    latest = { version: String(j.tag_name || '').replace(/^v/, ''), url: j.html_url, apk: apk?.browser_download_url || null, zip: zip?.browser_download_url || null };
+  } catch { /* offline: try again tomorrow */ }
+}
+setTimeout(checkLatest, 30_000);
+setInterval(checkLatest, 24 * 3600_000);
+
 async function status() {
   const models = await Promise.all(CFG.models.map(async (m) => ({ id: m.id, name: m.name, port: m.port, running: await portOpen(m.port) })));
   return {
@@ -373,6 +391,8 @@ async function status() {
     models,
     opencode: { running: await portOpen(CFG.opencodePort) },
     backends: enabledTools(),
+    version: VERSION,
+    latest,
     projects: CFG.projects,
     wol: wolInfo(),
     relay,
@@ -656,6 +676,14 @@ const opencode = {
     if (mode) { await ocApi('POST', `/api/session/${id}/agent`, { agent: mode }); ocModeOf.set(id, mode); }
     return { ok: true };
   },
+  async limits() {
+    const r = await ocApi('GET', '/api/experimental/usage/limits').catch(() => ({ data: null }));
+    const d = r.data; if (!d) return [];
+    const arr = Array.isArray(d) ? d : (d.meters || d.limits || []);
+    return arr.filter((x) => x && (x.percent != null || (x.used != null && x.limit))).map((x) => ({
+      name: x.name || x.id || '', percent: Math.round(x.percent ?? (x.used * 100 / x.limit)), resetsAt: x.resetsAt || x.resetAt || null,
+    }));
+  },
   async commands() {
     const [c, k] = await Promise.all([ocApi('GET', '/api/command').catch(() => ({ data: [] })), ocApi('GET', '/api/skill').catch(() => ({ data: [] }))]);
     return [
@@ -679,6 +707,8 @@ const cl = {
   cwdOf: new Map(),    // sessionId -> cwd
   modelOf: new Map(),  // sessionId -> model alias
   effortOf: new Map(), // sessionId -> low|medium|high|xhigh|max
+  lastModel: new Map(), // sessionId -> model id of the last answer
+  ctxCache: new Map(),  // sessionId -> { at, used, max } for chats not running
   modeOf: new Map(),   // sessionId -> default|acceptEdits|plan
 };
 function inputQueue() {
@@ -753,7 +783,7 @@ function startClaudeRun({ resume, cwd, model, effort, mode }) {
     try {
       for await (const m of run.q) {
         if (m.session_id && !run.sessionId) { run.sessionId = m.session_id; cl.runs.set(m.session_id, run); cl.cwdOf.set(m.session_id, cwd); }
-        if (m.type === 'result') { run.busy = false; run.lastError = m.is_error ? (m.result || m.subtype) : undefined; if (run.sessionId) emitDone('claude', run.sessionId, run.lastError); }
+        if (m.type === 'result') { if (run.sessionId) { cl.ctxCache.delete(run.sessionId); if (m.modelUsage) { const k = Object.keys(m.modelUsage); if (k.length) cl.lastModel.set(run.sessionId, k[k.length - 1]); } } run.busy = false; run.lastError = m.is_error ? (m.result || m.subtype) : undefined; if (run.sessionId) emitDone('claude', run.sessionId, run.lastError); }
         if (run.sessionId) emit({ type: 'changed', backend: 'claude', sessionId: run.sessionId, error: run.lastError });
       }
     } catch (e) {
@@ -864,7 +894,10 @@ const claude = {
     let run = cl.runs.get(id);
     if (!run) {
       if (!cl.cwdOf.has(id)) await claude.sessions();
-      run = startClaudeRun({ resume: id, cwd: cl.cwdOf.get(id), model: cl.modelOf.get(id), effort: cl.effortOf.get(id), mode: cl.modeOf.get(id) });
+      // No model picked on the phone: keep the one this chat used last (user: not Claude Code's default).
+      const chosen = cl.modelOf.get(id);
+      const model = chosen && chosen !== 'default' ? chosen : (chosen === 'default' ? undefined : await claudeLastModel(id).catch(() => null));
+      run = startClaudeRun({ resume: id, cwd: cl.cwdOf.get(id), model, effort: cl.effortOf.get(id), mode: cl.modeOf.get(id) });
       cl.runs.set(id, run);
     }
     run.busy = true; run.lastUsed = Date.now(); run.push(userMsg(text, saved));
@@ -878,16 +911,22 @@ const claude = {
     if (run?.q) {
       try { const u = await run.q.getContextUsage({ detail: 'summary' }); return { used: u.totalTokens, max: u.maxTokens }; } catch { /* fall back */ }
     }
-    const list = await getSessionMessages(id, {});
-    for (let i = list.length - 1; i >= 0; i--) {
-      const u = list[i].message?.usage;
-      if (list[i].type === 'assistant' && u) return { used: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.output_tokens || 0), max: null };
-    }
-    return { used: 0, max: null };
+    // Not running: open it read-only in a short Claude Code process (about 2 s, no prompt sent); kept 1 minute.
+    const hit = cl.ctxCache.get(id);
+    if (hit && Date.now() - hit.at < 60_000) return { used: hit.used, max: hit.max };
+    if (!cl.cwdOf.has(id)) await claude.sessions();
+    const lm = cl.modelOf.get(id) && cl.modelOf.get(id) !== 'default' ? cl.modelOf.get(id) : await claudeLastModel(id).catch(() => null);
+    const { q, done } = clAsk({ cwd: cl.cwdOf.get(id) || ROOT, resume: id, settingSources: ['user', 'project', 'local'], ...(lm ? { model: lm } : {}) });
+    try {
+      const u = await withTimeout(q.getContextUsage({ detail: 'summary' }), 20000);
+      cl.ctxCache.set(id, { at: Date.now(), used: u.totalTokens, max: u.maxTokens });
+      return { used: u.totalTokens, max: u.maxTokens };
+    } catch { return { used: 0, max: null }; } finally { done(); }
   },
   async options(id) {
     return {
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'], effort: cl.effortOf.get(id) || '',
+      lastModel: claudeModelName(await claudeLastModel(id).catch(() => null)),
       modes: [
         { id: 'default', name: t('每次詢問', 'Ask first'), description: t('改檔案、執行指令前先問你', 'Asks before editing files or running commands') },
         { id: 'acceptEdits', name: t('自動接受編輯', 'Accept edits'), description: t('改檔案不用問，執行指令仍會問', 'Edits files without asking; still asks for commands') },
@@ -906,6 +945,7 @@ const claude = {
     return { ok: true };
   },
   async commands(cwd) { return claudeCommandList(cwd); },
+  async limits() { return claudeLimits(); },
 
   // Stops a running turn first, then deletes the transcript (SDK deleteSession searches all project folders).
   // Same title the desktop app shows (the SDK writes it into the session file).
@@ -956,9 +996,11 @@ const claude = {
     return [...common, ...more];
   },
   async setModel(id, { model }) {
-    cl.modelOf.set(id, model);
+    // "" = same as this chat used last (the default when nothing is picked); "default" = Claude Code's default.
+    if (model) cl.modelOf.set(id, model); else cl.modelOf.delete(id);
     const r = cl.runs.get(id);
-    if (r) await r.q.setModel(model === 'default' ? undefined : model).catch(() => {});
+    const use = !model ? await claudeLastModel(id).catch(() => null) : model === 'default' ? undefined : model;
+    if (r) await r.q.setModel(use || undefined).catch(() => {});
     return { ok: true };
   },
 };
@@ -1186,6 +1228,15 @@ const codex = {
     return [{ id: 'default', name: t('預設', 'Default'), common: true }, ...list.sort((a, b) => (b.common - a.common) || (b.def - a.def))].map(({ def, ...m }) => m);
   },
   async setModel(id, { model }) { if (model && model !== 'default') cx.modelOf.set(id, model); else cx.modelOf.delete(id); return { ok: true }; },
+  async limits() {
+    const r = await cxApi('account/rateLimits/read', {}).catch(() => null);
+    const win = (w, fb) => w && w.usedPercent != null ? [{
+      name: w.windowDurationMins === 300 ? t('5 小時', '5 hours') : w.windowDurationMins === 10080 ? t('7 天', '7 days')
+        : w.windowDurationMins ? (w.windowDurationMins >= 1440 ? t(`${Math.round(w.windowDurationMins / 1440)} 天`, `${Math.round(w.windowDurationMins / 1440)} days`) : t(`${Math.round(w.windowDurationMins / 60)} 小時`, `${Math.round(w.windowDurationMins / 60)} hours`)) : fb,
+      percent: Math.round(w.usedPercent), resetsAt: w.resetsAt ? w.resetsAt * 1000 : null }] : [];
+    const rl = r?.rateLimits;
+    return rl ? [...win(rl.primary, t('主要', 'Primary')), ...win(rl.secondary, t('次要', 'Secondary'))] : [];
+  },
   // Codex reports usage after each turn; before the first turn since the server started it is unknown.
   async context(id) { return cx.usage.get(id) || { used: 0, max: null }; },
   async options(id) {
@@ -1220,6 +1271,43 @@ const codex = {
 const BACKENDS = { opencode, claude, codex };
 INSTALLED.codex = !!CODEX_EXE;
 function toolsState() { return Object.fromEntries(Object.keys(INSTALLED).map((k) => [k, { installed: !!INSTALLED[k], enabled: !!INSTALLED[k] && CFG.tools?.[k] !== false }])); }
+
+// A Claude Code process with no prompt: used to ask things (limits, context of an idle chat). Costs nothing.
+function clAsk(opts) {
+  const input = inputQueue();
+  const q = query({ prompt: input, options: { cwd: ROOT, settingSources: ['user'], ...CLAUDE_OPTS, ...opts } });
+  return { q, done: () => input.close() };
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
+const LIMIT_NAMES = { five_hour: ['5 小時', '5 hours'], seven_day: ['7 天', '7 days'], seven_day_opus: ['Opus 7 天', 'Opus 7 days'], seven_day_sonnet: ['Sonnet 7 天', 'Sonnet 7 days'] };
+let clLimits = null;
+async function claudeLimits() {
+  if (clLimits && Date.now() - clLimits.at < 120_000) return clLimits.list;
+  const { q, done } = clAsk({});
+  try {
+    const u = await withTimeout(q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }), 20000);
+    const list = !u.rate_limits_available ? [] : Object.entries(u.rate_limits || {})
+      .filter(([k, v]) => LIMIT_NAMES[k] && v && v.utilization != null)
+      .map(([k, v]) => ({ name: t(...LIMIT_NAMES[k]), percent: Math.round(v.utilization_precise ?? v.utilization), resetsAt: v.resets_at ? Date.parse(v.resets_at) : null }));
+    clLimits = { at: Date.now(), list };
+    return list;
+  } catch (e) { console.error('claude limits:', e.message || e); return []; } finally { done(); }
+}
+/** "claude-opus-5-5" → "Opus 5.5", "claude-haiku-4-5-20251001" → "Haiku 4.5". */
+function claudeModelName(id) {
+  const m = String(id || '').match(/claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?/);
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? '.' + m[3] : ''}` : String(id || '');
+}
+/** The model this chat's last answer came from (so continuing it keeps that model). */
+async function claudeLastModel(id) {
+  if (cl.lastModel.has(id)) return cl.lastModel.get(id);
+  const list = await getSessionMessages(id, {});
+  for (let i = list.length - 1; i >= 0; i--) {
+    const mdl = list[i].type === 'assistant' && list[i].message?.model;
+    if (mdl && mdl !== '<synthetic>') { cl.lastModel.set(id, mdl); return mdl; }
+  }
+  return null;
+}
 
 // Slash commands and skills Claude Code sees in a folder (the user's own included). Needs a short-lived
 // Claude Code process, no prompt is sent; kept 10 minutes per folder.
@@ -1327,7 +1415,7 @@ const server = http.createServer(async (req, res) => {
   // For the RemoteDeck.exe window (this PC only): pairing info and the QR code as PNG.
   if (p === '/local/info' && local) {
     const tip = tailscaleIp();
-    return send(res, 200, { host: tip ? `${tip}:${CFG.port}` : '', token: CFG.token, tailscale: !!tip, port: CFG.port, backends: enabledTools(), tools: toolsState(), version: VERSION, shareDir: SHARE_DIR });
+    return send(res, 200, { host: tip ? `${tip}:${CFG.port}` : '', token: CFG.token, tailscale: !!tip, port: CFG.port, backends: enabledTools(), tools: toolsState(), version: VERSION, latest, shareDir: SHARE_DIR });
   }
   if (p === '/local/tools' && local && req.method === 'POST') {
     const b = await readBody(req);
@@ -1453,6 +1541,7 @@ const server = http.createServer(async (req, res) => {
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/context$/)) && req.method === 'GET') return send(res, 200, await b.context(mm[1]));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/options$/)) && req.method === 'GET') return send(res, 200, await b.options(mm[1]));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/options$/)) && req.method === 'POST') return send(res, 200, await b.setOptions(mm[1], await readBody(req)));
+      if (rest === '/limits' && req.method === 'GET') return send(res, 200, await b.limits());
       if (rest === '/commands' && req.method === 'GET') return send(res, 200, await b.commands(url.searchParams.get('cwd') || ROOT));
       if ((mm = rest.match(/^\/sessions\/([\w-]+)\/title$/)) && req.method === 'POST') {
         const t = String((await readBody(req)).title || '').trim().slice(0, 120);

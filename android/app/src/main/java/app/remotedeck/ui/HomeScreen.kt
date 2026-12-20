@@ -119,6 +119,34 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             LinkToggle(state)
         }
     }
+    // New version on GitHub (the PC checks once a day; the phone itself never asks). Tap to download.
+    val update: @Composable () -> Unit = {
+        val l = s?.latest
+        val appOld = l != null && app.remotedeck.newerVersion(l.version, BuildConfig.VERSION_NAME)
+        val pcOld = l != null && s.pcVersion.isNotBlank() && app.remotedeck.newerVersion(l.version, s.pcVersion)
+        var hide by rememberSaveable(l?.version) { mutableStateOf(false) }
+        if (l != null && (appOld || pcOld) && !hide) Panel(accent = Lime) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(tr("有新版本 v${l.version}", "New version v${l.version}"), color = Lime, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        when {
+                            appOld && pcOld -> tr("手機 App 和電腦端都可以更新。", "Update both this app and the PC.")
+                            appOld -> tr("這支手機的 App 可以更新。", "This app can be updated.")
+                            else -> tr("電腦端可以更新：從工作列圖示結束 RemoteDeck，解壓縮新版覆蓋舊資料夾。", "Update the PC: quit RemoteDeck from the tray and unzip the new version over the old folder.")
+                        },
+                        color = Muted, style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text("✕", color = Muted, modifier = Modifier.clip(BtnShape).clickable { hide = true }.padding(8.dp))
+            }
+            val uri = androidx.compose.ui.platform.LocalUriHandler.current
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (appOld && l.apk.isNotBlank()) PrimaryButton(tr("下載 App", "Download app"), onClick = { runCatching { uri.openUri(l.apk) } }, colors = listOf(Lime))
+                GhostButton(tr("更新內容", "What's new"), onClick = { runCatching { uri.openUri(l.url) } }, color = Lime)
+            }
+        }
+    }
     val wake: @Composable () -> Unit = {
         if (!state.online && !state.paused) Panel(highlight = true) {
             Text(tr("連不上電腦", "Can't reach the PC"), fontWeight = FontWeight.SemiBold, color = Signal)
@@ -243,7 +271,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             // One scroll for the page; the two columns share the taller one's height and their last panels stretch
             // to fill it, so left and right always end at the same line (user: avoid one side long, one short).
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                header()
+                header(); update()
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { wake(); pending(); actions(); models(); hardware(Modifier); relayPanel(Modifier.weight(1f)) }
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) { recent(); footer(Modifier.weight(1f)) }
@@ -251,7 +279,7 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
             }
         } else {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                header(); wake(); pending(); actions(); recent(); hardware(Modifier); models(); relayPanel(Modifier); footer(Modifier)
+                header(); update(); wake(); pending(); actions(); recent(); hardware(Modifier); models(); relayPanel(Modifier); footer(Modifier)
             }
         }
     }

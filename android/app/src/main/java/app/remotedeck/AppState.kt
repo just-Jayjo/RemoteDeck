@@ -26,6 +26,7 @@ class AgentState(val backend: String) {
     var context by mutableStateOf<ContextUse?>(null)
     var options by mutableStateOf<AgentOptions?>(null)
     var commands by mutableStateOf<List<AgentCommand>?>(null)
+    var limits by mutableStateOf<List<UsageLimit>?>(null)
     var loading by mutableStateOf(false)
     var sending by mutableStateOf(false)
     val current: Session? get() = sessions.firstOrNull { it.id == currentId }
@@ -586,6 +587,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val a = api ?: return; val id = agent.currentId ?: return
         viewModelScope.launch { runCatching { a.context(agent.backend, id) }.onSuccess { if (agent.currentId == id) agent.context = it } }
     }
+    /** Plan quota for this AI tool (the PC keeps it 2 minutes, so asking often is cheap). */
+    fun loadLimits(agent: AgentState) {
+        val a = api ?: return
+        viewModelScope.launch { runCatching { a.limits(agent.backend) }.onSuccess { agent.limits = it } }
+    }
     fun loadOptions(agent: AgentState) {
         val a = api ?: return; val id = agent.currentId ?: return
         viewModelScope.launch { runCatching { a.options(agent.backend, id) }.onSuccess { if (agent.currentId == id) agent.options = it } }
@@ -630,4 +636,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
 fun effortLabel(e: String) = when (e) {
     "" -> tr("預設", "Default"); "minimal" -> tr("最少", "Minimal"); "low" -> tr("低", "Low"); "medium" -> tr("中", "Medium")
     "high" -> tr("高", "High"); "xhigh" -> tr("很高", "Extra high"); "max" -> tr("最高", "Max"); else -> e
+}
+
+/** "1.0.10" > "1.0.9": compares number by number. */
+fun newerVersion(a: String, b: String): Boolean {
+    val x = a.split('.').map { it.toIntOrNull() ?: 0 }; val y = b.split('.').map { it.toIntOrNull() ?: 0 }
+    for (i in 0 until maxOf(x.size, y.size)) { val d = x.getOrElse(i) { 0 } - y.getOrElse(i) { 0 }; if (d != 0) return d > 0 }
+    return false
 }

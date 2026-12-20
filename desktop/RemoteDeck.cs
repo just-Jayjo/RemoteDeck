@@ -62,6 +62,7 @@ static class L {
         { "RemoteDeck needs a firewall rule so your phone can reach this PC through Tailscale (Tailscale addresses only). Windows will ask for permission once.",
           "RemoteDeck 需要一條防火牆規則，手機才能透過 Tailscale 連到這台電腦（只允許 Tailscale 位址）。Windows 會跳出一次權限確認。" },
         { "Server files not found next to RemoteDeck.exe.", "在 RemoteDeck.exe 旁邊找不到伺服器檔案。" },
+        { "New version", "有新版本" },
     };
     public static string T(string en) { string v; return Zh && zh.TryGetValue(en, out v) ? v : en; }
 }
@@ -176,7 +177,9 @@ class MainForm : Form {
         quitBtn = Btn(226, 634, 190, Pink); quitBtn.Click += delegate { Quit(); };
         uninstall = new LinkLabel { Left = 26, Top = 686, Width = 200, Height = 22, LinkColor = Muted, ActiveLinkColor = Pink, BackColor = Color.Transparent };
         uninstall.Click += delegate { Uninstall(); }; Controls.Add(uninstall);
-        version = Lbl(250, 686, 166, 22, 9, Line); version.TextAlign = ContentAlignment.TopRight;
+        version = Lbl(226, 686, 190, 22, 9, Line); version.TextAlign = ContentAlignment.TopRight;
+        // Newer release on GitHub (the server checks once a day): the label turns green and opens the release page.
+        version.Click += delegate { if (latestUrl != null) try { Process.Start(latestUrl); } catch { } };
     }
 
     void ApplyLanguage() {
@@ -277,8 +280,25 @@ class MainForm : Form {
             }
             applying = false;
         }
-        version.Text = "v" + info["version"];
+        var lt = info.ContainsKey("latest") ? info["latest"] as Dictionary<string, object> : null;
+        var lv = lt != null ? lt["version"] as string : null;
+        if (lv != null && Newer(lv, info["version"] as string)) {
+            latestUrl = lt["url"] as string;
+            version.Text = L.T("New version") + " v" + lv + " ›"; version.ForeColor = Good; version.Cursor = Cursors.Hand;
+        } else { latestUrl = null; version.Text = "v" + info["version"]; version.ForeColor = Line; version.Cursor = Cursors.Default; }
         ShowToken();
+    }
+
+    string latestUrl;
+    static bool Newer(string a, string b) {
+        var x = (a ?? "").Split('.'); var y = (b ?? "").Split('.');
+        for (int i = 0; i < Math.Max(x.Length, y.Length); i++) {
+            int p = 0, q = 0;
+            if (i < x.Length) int.TryParse(x[i], out p);
+            if (i < y.Length) int.TryParse(y[i], out q);
+            if (p != q) return p > q;
+        }
+        return false;
     }
 
     void SetTool(string name, bool on) {

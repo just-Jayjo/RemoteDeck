@@ -26,7 +26,10 @@ data class Status(
     val models: List<ModelInfo>, val opencodeRunning: Boolean, val projects: List<String>, val wol: Wol?, val relay: Relay? = null,
     /** Which AI tools the PC has installed (older servers send nothing: assume both). */
     val backends: Map<String, Boolean> = mapOf("opencode" to true, "claude" to true, "codex" to false),
+    /** RemoteDeck version on the PC, and the newest release the PC found on GitHub (null = not checked / older PC). */
+    val pcVersion: String = "", val latest: Latest? = null,
 )
+data class Latest(val version: String, val url: String, val apk: String)
 data class Session(val id: String, val title: String, val updated: Long, val cwd: String, val model: String, val busy: Boolean)
 /** type: text / reasoning / tool / image. For image, `src` is a PC file path (fetched via /api/image) or an http(s) URL. */
 data class Part(val type: String, val text: String = "", val tool: String = "", val input: String = "", val status: String = "", val output: String = "", val src: String = "")
@@ -83,6 +86,8 @@ class Api(val host: String, private val token: String) {
             wol = o.optJSONObject("wol")?.let { Wol(it.str("mac"), it.str("broadcast"), it.str("lanIp")) },
             relay = o.optJSONObject("relay")?.let { Relay(it.str("addr"), it.str("name"), it.optLong("seen")) },
             backends = o.optJSONObject("backends")?.let { b -> b.keys().asSequence().associateWith { k -> b.optBoolean(k, false) } } ?: mapOf("opencode" to true, "claude" to true),
+            pcVersion = o.str("version"),
+            latest = o.optJSONObject("latest")?.let { Latest(it.str("version"), it.str("url"), it.str("apk")) }?.takeIf { it.version.isNotBlank() },
         )
     }
 
@@ -176,12 +181,15 @@ class Api(val host: String, private val token: String) {
         AgentOptions(
             o.optJSONArray("efforts")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(), o.str("effort"),
             o.optJSONArray("modes")?.objects()?.map { AgentMode(it.str("id"), it.str("name"), it.str("description")) } ?: emptyList(), o.str("mode"),
+            o.str("lastModel"),
         )
     }
     suspend fun setOptions(backend: String, sid: String, effort: String? = null, mode: String? = null) {
         val b = JSONObject(); if (effort != null) b.put("effort", effort); if (mode != null) b.put("mode", mode)
         call("/api/agents/$backend/sessions/$sid/options", b)
     }
+    suspend fun limits(backend: String): List<UsageLimit> = JSONArray(call("/api/agents/$backend/limits")).objects()
+        .map { UsageLimit(it.str("name"), it.optInt("percent"), if (it.isNull("resetsAt")) null else it.optLong("resetsAt")) }
     suspend fun commands(backend: String, cwd: String): List<AgentCommand> =
         JSONArray(call("/api/agents/$backend/commands?cwd=" + java.net.URLEncoder.encode(cwd, "UTF-8"))).objects()
             .map { AgentCommand(it.str("name"), it.str("description"), it.str("kind"), it.str("insert")) }
@@ -294,6 +302,8 @@ fun explainConnectError(e: Throwable?): String {
 /** Tokens the open chat uses now; max is null when the PC can't tell. */
 data class ContextUse(val used: Long, val max: Long?)
 data class AgentMode(val id: String, val name: String, val description: String)
-data class AgentOptions(val efforts: List<String>, val effort: String, val modes: List<AgentMode>, val mode: String)
+data class AgentOptions(val efforts: List<String>, val effort: String, val modes: List<AgentMode>, val mode: String, val lastModel: String = "")
+/** Plan quota: one window (5 hours, 7 days…), percent used and when it resets (epoch ms). */
+data class UsageLimit(val name: String, val percent: Int, val resetsAt: Long?)
 /** A slash command or skill; insert = what goes into the message box. */
 data class AgentCommand(val name: String, val description: String, val kind: String, val insert: String)
