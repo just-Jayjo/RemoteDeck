@@ -260,11 +260,32 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
     val relayPanel: @Composable (Modifier) -> Unit = { m ->
         Panel(m, accent = Lime) {
             SectionTitle(tr("家中喚醒中繼", "Home wake relay"), color = Lime, index = "05")
-            Text(tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插著充電，在外面也能喚醒電腦。", "Leave an old phone at home on Wi-Fi with Tailscale on and charging, and you can wake the PC from anywhere."), color = Muted, style = MaterialTheme.typography.bodySmall)
+            Text(tr("舊手機留在家裡 Wi-Fi、開 Tailscale、插牆上的充電器，在外面也能喚醒電腦。不要插在電腦上充電：電腦休眠時 USB 不供電，中繼會跟著進入省電而斷線。",
+                "Leave an old phone at home on Wi-Fi with Tailscale on and plugged into a wall charger, and you can wake the PC from anywhere. Don't charge it from the PC: its USB has no power while the PC sleeps, and the relay drops into battery saving."), color = Muted, style = MaterialTheme.typography.bodySmall)
             SettingRow(tr("這台當中繼", "Use this phone as relay"), "", if (state.relayMode) Lime else Muted, action = if (state.relayMode) tr("已開啟", "On") else tr("關閉", "Off")) { state.toggleRelayMode(!state.relayMode) }
             HorizontalDivider(color = Line)
             SettingRow(tr("目前的中繼", "Current relay"), "", Muted, value2 = state.relay?.let { it.name.ifBlank { it.addr.substringBefore(':') } } ?: tr("還沒有", "None yet")) {}
-            if (state.relayMode) TailscaleBatteryHint()
+            if (state.relayMode) {
+                // Found by the user: the relay charged from the PC's USB, lost power when the PC slept, and Android's
+                // battery saving (Doze) then cut its network. Show charging and the battery exemption right here.
+                val ctx = LocalContext.current
+                var tick by remember { mutableStateOf(0) }
+                LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(2000); tick++ } } // local checks only, no network
+                val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+                val exempt = remember(tick) { pm.isIgnoringBatteryOptimizations(ctx.packageName) }
+                val charging = remember(tick) { (ctx.getSystemService(android.content.Context.BATTERY_SERVICE) as android.os.BatteryManager).isCharging }
+                HorizontalDivider(color = Line)
+                SettingRow(tr("充電", "Charging"), "", if (charging) Lime else Warn, value2 = if (charging) tr("充電中", "Charging") else tr("沒在充電", "Not charging")) {}
+                HorizontalDivider(color = Line)
+                SettingRow(tr("RemoteDeck 省電限制", "RemoteDeck battery saving"), "", if (exempt) Lime else Danger,
+                    action = if (exempt) tr("不受限制", "Unrestricted") else tr("解除", "Turn off")) {
+                    if (!exempt) runCatching {
+                        ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:${ctx.packageName}")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+                if (!exempt) Text(tr("沒解除的話，中繼沒插電時手機省電會停掉它。", "Without this, battery saving stops the relay whenever it's unplugged."), color = Danger, style = MaterialTheme.typography.bodySmall)
+                TailscaleBatteryHint()
+            }
         }
     }
     val footer: @Composable (Modifier) -> Unit = { m ->
