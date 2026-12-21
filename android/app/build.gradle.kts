@@ -20,7 +20,7 @@ android {
         applicationId = "app.remotedeck"
         minSdk = 26
         targetSdk = 34
-        versionCode = 47
+        versionCode = 49
         versionName = "1.0.5"
     }
 

@@ -12,6 +12,7 @@
 
     <queries>
         <package android:name="com.limelight" />
+        <package android:name="com.tailscale.ipn" />
     </queries>
 
     <!-- Cleartext is fine here: traffic only goes over Tailscale, which is encrypted (WireGuard). -->

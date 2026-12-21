@@ -150,6 +150,24 @@ fun HomeScreen(state: AppState, onAgent: (backend: String) -> Unit) {
     val wake: @Composable () -> Unit = {
         if (!state.online && !state.paused) Panel(highlight = true) {
             Text(tr("連不上電腦", "Can't reach the PC"), fontWeight = FontWeight.SemiBold, color = Signal)
+            // Tell which side is broken (user: away from home it said relay and PC offline, and Tailscale showed a
+            // DNS error). Both addresses are IPs, so a DNS error comes from this phone's Tailscale, not from home.
+            LaunchedEffect(Unit) { state.checkRelay(force = true) }
+            val tsIp = remember(state.relayChecked) { app.remotedeck.tailscaleIp() }
+            val ctx = LocalContext.current
+            val diag = when {
+                tsIp == null -> tr("這支手機的 Tailscale 沒有連線。打開 Tailscale 按連線，再回來重試。",
+                    "Tailscale isn't connected on this phone. Open Tailscale, connect, then try again.")
+                state.relay != null && state.relayOnline == false -> tr("Tailscale 有開，但家裡的電腦和中繼手機都沒回應，多半是這支手機的 Tailscale 其實沒連通。Tailscale 裡有 DNS 或連線警告時，把它關掉再打開；學校網路可能擋 Tailscale，換行動網路試試。",
+                    "Tailscale is on, but neither the PC nor the relay phone answers, so this phone's Tailscale is probably not really through. If Tailscale shows a DNS or connection warning, turn it off and on again; school networks may block it, so try mobile data.")
+                else -> null
+            }
+            if (diag != null) {
+                Text(diag, color = Danger, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                GhostButton(tr("打開 Tailscale", "Open Tailscale"), onClick = {
+                    ctx.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")?.let { i -> runCatching { ctx.startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) } }
+                }, modifier = Modifier.fillMaxWidth())
+            }
             Text(tr("可能在休眠、伺服器還沒啟動，或手機 Tailscale 沒連線。電腦重新開機後約一分鐘會自動連回。", "It may be asleep, RemoteDeck may not be running yet, or Tailscale is off on this phone. After a restart it reconnects in about a minute."), color = Muted, style = MaterialTheme.typography.bodyMedium)
             TailscaleBatteryHint()
             Text(

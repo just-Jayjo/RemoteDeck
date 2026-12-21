@@ -142,6 +142,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var autoPaused by mutableStateOf(false)
         private set
     private var lastTouch = System.currentTimeMillis()
+    /** When the open chat last changed. A chat the PC is running (not started from the phone) shows busy=false,
+     *  so without this the 10-minute idle pause stopped updates while the user was just reading along. */
+    private var lastChatChange = 0L
     fun touched() {
         lastTouch = System.currentTimeMillis()
         if (autoPaused) { autoPaused = false; paused = false; if (api != null && foreground) connect() }
@@ -150,7 +153,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (true) {
                 delay(30_000)
-                val aiRunning = agents.values.any { ag -> ag.sending || ag.sessions.any { it.busy } }
+                val aiRunning = agents.values.any { ag -> ag.sending || ag.sessions.any { it.busy } } ||
+                    System.currentTimeMillis() - lastChatChange < 3 * 60_000L
                 if (foreground && !paused && api != null && !aiRunning && System.currentTimeMillis() - lastTouch > 10 * 60_000L) {
                     autoPaused = true; paused = true
                     statusJob?.cancel(); events?.cancel(); events = null
@@ -515,7 +519,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val list = runCatching { a.sessions(agent.backend) }.getOrNull() ?: continue
             setSessions(agent, list)
             val now = list.firstOrNull { it.id == id }?.updated ?: continue
-            if (now != last) { last = now; loadMessages(agent, quiet = true) }
+            if (now != last) { last = now; lastChatChange = System.currentTimeMillis(); loadMessages(agent, quiet = true) }
         }
     }
 
